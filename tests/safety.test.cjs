@@ -9,6 +9,48 @@ const POLICY = { minAgeDays: 30, cutoffAt: '2026-10-29T00:00:00.000Z' };
 const ordinary = (extra = {}) => ({ id: A, gizmo_id: null, conversation_template_id: null, pinned_time: null, is_starred: false, update_time: '2020-01-01T00:00:00.000Z', ...extra });
 const result = (list = ordinary(), detail = ordinary(), index = new Set()) => S.classifyConversation(list, detail, index, POLICY);
 
+describe('inventory classification for a complete review', () => {
+  test('lists a rule match without claiming a fresh independent detail check', () => {
+    const row = Object.freeze(ordinary());
+    const classification = S.classifyInventoryConversation(row, new Set(), POLICY);
+    assert.equal(classification.classification, 'eligible');
+    assert.match(classification.reason, /loaded chat list/);
+    assert.match(classification.reason, /checked before deletion/);
+    assert.equal(classification.pinned, false);
+  });
+
+  test('missing required list evidence stays unverified instead of receiving safe defaults', () => {
+    for (const fields of [['pinned_time', 'is_starred'], ['gizmo_id', 'conversation_template_id'], ['update_time']]) {
+      const row = ordinary();
+      for (const field of fields) delete row[field];
+      assert.equal(S.classifyInventoryConversation(row, new Set(), POLICY).classification, 'unverified');
+      for (const field of fields) assert.equal(Object.hasOwn(row, field), false);
+    }
+  });
+
+  test('classifies every supported positive exclusion directly from inventory evidence', () => {
+    for (const changed of [
+      { is_starred: true }, { project_id: 'g-p-example' },
+      { update_time: '2026-11-01T00:00:00.000Z' }, { is_visible: false }, { is_archived: true }
+    ]) assert.equal(S.classifyInventoryConversation(ordinary(changed), new Set(), POLICY).classification, 'protected');
+    assert.equal(S.classifyInventoryConversation(ordinary(), new Set([A]), POLICY).classification, 'protected');
+  });
+
+  test('honors explicitly disabled keep rules while retaining the age requirement', () => {
+    const policy = { ...POLICY, keepPinned: false, keepProjects: false };
+    assert.equal(S.classifyInventoryConversation(ordinary({ is_starred: true, project_id: 'g-p-example' }), new Set([A]), policy).classification, 'eligible');
+    assert.equal(S.classifyInventoryConversation(ordinary({ is_starred: true, update_time: '2026-11-01T00:00:00.000Z' }), new Set(), policy).classification, 'protected');
+  });
+
+  test('an inventory match never replaces the independent detail checks required for deletion', () => {
+    const row = ordinary();
+    assert.equal(S.classifyInventoryConversation(row, new Set(), POLICY).classification, 'eligible');
+    for (const detail of [ordinary({ is_starred: true }), ordinary({ project_id: 'g-p-example' }), ordinary({ update_time: '2026-11-01T00:00:00.000Z' }), { id: A }, ordinary({ id: B })]) {
+      assert.notEqual(S.classifyConversation(row, detail, new Set(), POLICY).classification, 'eligible');
+    }
+  });
+});
+
 describe('conversation classification fails closed', () => {
   test('requires explicit null membership in both independent responses', () => {
     assert.equal(result().classification, 'eligible');

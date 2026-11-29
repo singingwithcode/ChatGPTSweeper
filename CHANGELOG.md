@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.6.0 — November 28, 2026
+
+- Remove the ten-chat selection and deletion cap from the interface, controller, and engine. Process every explicitly selected eligible chat sequentially in one operation.
+- Remove the typed DELETE N field and phrase protocol. A normal review summary and Delete selected chats button authorize the selection.
+- Reduce shared request start spacing from ten seconds to one second and remove the extra 900 ms pause between chats. Retain fresh per-chat identity and metadata checks, the initial Project refresh, and sequential deletion.
+- Remove the extension-imposed 120-request hourly quota and its countdown, capacity forecasts, and budget recovery paths. Migrate saved state by dropping the old local budget while preserving cooldowns recorded after actual HTTP 429 responses.
+- For new HTTP 429 responses, honor the server's valid future Retry-After deadline without adding a one-hour minimum. Use a one-minute fallback only when no usable deadline exists. Keep explicit resume and never automatically retry a deletion.
+- Preserve complete-inventory scanning, default pin/Project exclusions, all age choices, account binding, cancellation, and unknown-outcome handling.
+- Add synthetic regression coverage for selecting and deleting all 167 eligible chats without typing, exceeding the old request quota, one-second pacing, saved-state migration, and server deadlines.
+
+## 1.5.0 — November 28, 2026
+
+- Remove the automatic ten-match scan stop and deletion-reserve scan checkpoints introduced in v1.4.0. A completed scan classifies every loaded chat and leaves no Pending backlog.
+- Classify the complete history and Project inventories directly against the saved rules. Scanning no longer requests individual conversation details; all matching inventory rows appear under Eligible.
+- Retain the full independent identity, Project, and conversation-detail checks immediately before each selected deletion. A history match cannot authorize a deletion without those fresh checks.
+- Require complete lists, classification, and final identity verification before scanComplete and usable approval. An interrupted scan remains incomplete.
+- Remove Check more and early-review controls. Keep Refresh review / Review remaining chats for the entire saved review, with ten selections per confirmed deletion batch only.
+- Explain Eligible as a match in the loaded inventory, with current details rechecked before deletion. Missing or conflicting required evidence remains unselectable with a reason.
+- Test the exact large-list regression: 167 matching inventory rows become 167 eligible rows in one scan, with zero per-chat detail GETs and no unchecked backlog; pinned and Project fixtures remain protected.
+
 ## 1.4.0 — November 28, 2026
 
 - Open a ready review after ten additional eligible chats instead of requiring every candidate detail check to finish. Explicit continuations retain the complete queue and can reach every candidate.

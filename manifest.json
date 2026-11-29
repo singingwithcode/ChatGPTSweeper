@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Project Keeper for ChatGPT",
-  "version": "1.4.0",
-  "description": "Review chats using age, pin, Project, and archive rules. Pinned and Project chats are excluded by default; requests are paced.",
+  "version": "1.6.0",
+  "description": "Review all loaded chats by age, pin, Project, and archive rules. Recheck selected chats before deletion.",
   "minimum_chrome_version": "120",
   "permissions": ["activeTab", "scripting", "storage"],
   "background": {"service_worker": "background.js"},

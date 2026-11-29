@@ -5,8 +5,8 @@ const traffic=new TrafficGate({
   read:async()=> (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY],
   write:async state=>chrome.storage.local.set({[STORAGE_KEY]:state})
 });
-// The service worker is the only allocator. All tabs share persisted limits;
-// reopening the review or restarting the worker cannot reset the budget.
+// The service worker coordinates request spacing and saved 429 cooldowns
+// across tabs. There is no extension-imposed hourly quota.
 chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   if (sender.id!==chrome.runtime.id || message?.channel!=='project-keeper-traffic') return;
   let url;
@@ -18,10 +18,10 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   switch(message.action) {
     case 'RESERVE_REQUEST': job=traffic.reserve(); break;
     case 'RATE_LIMIT': job=traffic.recordRateLimit(message.retryAt); break;
-    case 'GET_TRAFFIC_STATE': job=traffic.status(message.minimumRemaining); break;
+    case 'GET_TRAFFIC_STATE': job=traffic.status(); break;
     default: return;
   }
-  job.then(state=>sendResponse({ok:true,state}),()=>sendResponse({ok:false,error:'Request-limit storage is unavailable. No request can proceed.'}));
+  job.then(state=>sendResponse({ok:true,state}),()=>sendResponse({ok:false,error:'Request pacing storage is unavailable. No request can proceed.'}));
   return true;
 });
 // activeTab grants access only when you click the extension. There is no
