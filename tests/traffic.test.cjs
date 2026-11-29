@@ -1,12 +1,12 @@
 'use strict';
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { TrafficGate, TrafficLimitError, createChromeTrafficClient, POLICY } = require('../lib/traffic.js');
+const { TrafficGate, TrafficLimitError, createChromeTrafficClient, POLICY, STORAGE_KEY } = require('../lib/traffic.js');
 
 const NOW = 1800000000000;
-function fixture() {
+function fixture(initialState) {
   let time = NOW;
-  let stored;
+  let stored = initialState === undefined ? undefined : structuredClone(initialState);
   let writes = 0;
   const dependencies = {
     read: async () => stored === undefined ? undefined : structuredClone(stored),
@@ -22,224 +22,175 @@ function fixture() {
   };
 }
 
-describe('persistent shared request budget', () => {
-  test('uses the fixed ten-second interval, 120-request hour and one-hour cooldown', () => {
-    assert.equal(POLICY.minIntervalMs, 10000);
-    assert.equal(POLICY.windowMs, 3600000);
-    assert.equal(POLICY.maxRequests, 120);
-    assert.equal(POLICY.cooldownMs, 3600000);
+function legacyState(extra = {}) {
+  const requests = Array.from({ length: 120 }, (_, index) => NOW - (120 - index) * 1000);
+  return { version: 1, requests, lastRequestAt: requests.at(-1), cooldownUntil: 0, budgetUntil: NOW + 3600000, ...extra };
+}
+
+describe('shared one-second pacing and actual server cooldowns', () => {
+  test('uses one-second spacing and a one-minute fallback without an hourly request budget', () => {
+    assert.deepEqual(POLICY, { minIntervalMs: 1000, fallbackCooldownMs: 60000 });
+    assert.equal(STORAGE_KEY, 'projectKeeperTrafficV1', 'existing installations must be migrated instead of silently resetting saved waits');
   });
 
-  test('serial reservations cannot both spend the same interval', async () => {
+  test('simultaneous reservations cannot both use the same request interval', async () => {
     const f = fixture();
     const results = await Promise.all([f.gate.reserve(), f.gate.reserve()]);
     assert.equal(results.filter(result => result.allowed).length, 1);
     const blocked = results.find(result => !result.allowed);
     assert.equal(blocked.reason, 'paced');
-    assert.equal(blocked.retryAt, NOW + POLICY.minIntervalMs);
-    f.setTime(NOW + POLICY.minIntervalMs);
+    assert.equal(blocked.retryAt, NOW + 1000);
+    f.setTime(NOW + 1000);
     assert.equal((await f.gate.reserve()).allowed, true);
   });
 
-  test('status queries do not spend requests', async () => {
+  test('hundreds of paced requests do not encounter the removed 120-request hourly stop', async () => {
     const f = fixture();
-    const first = await f.gate.reserve();
-    assert.equal(first.remaining, POLICY.maxRequests - 1);
-    for (let index = 0; index < 4; index++) assert.equal((await f.gate.status()).remaining, POLICY.maxRequests - 1);
-    f.setTime(NOW + POLICY.minIntervalMs);
-    assert.equal((await f.gate.reserve()).remaining, POLICY.maxRequests - 2);
-  });
-
-  test('the next rolling-window slot follows the earliest counted request without reserving or writing', async () => {
-    const f = fixture();
-    assert.equal((await f.gate.status()).nextWindowSlotAt, 0);
-    await f.gate.reserve();
-    f.setTime(NOW + POLICY.minIntervalMs);
-    await f.gate.reserve();
-    const writes = f.writes;
-    const status = await f.gate.status();
-    assert.equal(status.nextWindowSlotAt, NOW + POLICY.windowMs);
-    assert.equal(status.used, 2);
-    assert.equal(f.writes, writes);
-    f.setTime(NOW + POLICY.windowMs);
-    const restarted = await f.restart().status();
-    assert.equal(restarted.used, 1);
-    assert.equal(restarted.nextWindowSlotAt, NOW + POLICY.minIntervalMs + POLICY.windowMs);
-    assert.equal(f.writes, writes);
-    f.setTime(NOW + POLICY.minIntervalMs + POLICY.windowMs);
-    assert.equal((await f.gate.status()).nextWindowSlotAt, 0);
-  });
-
-  test('capacity forecasts wait for enough rolling slots and remain read-only', async () => {
-    const f = fixture();
-    for (let index = 0; index < POLICY.maxRequests - 2; index++) {
-      f.setTime(NOW + index * POLICY.minIntervalMs);
-      await f.gate.reserve();
+    for (let index = 0; index < 500; index++) {
+      f.setTime(NOW + index * 1000);
+      const result = await f.gate.reserve();
+      assert.equal(result.allowed, true, `request ${index + 1} was unexpectedly stopped`);
+      assert.equal(result.reason, null);
     }
-    f.setTime(NOW + (POLICY.maxRequests - 2) * POLICY.minIntervalMs);
-    const writes = f.writes;
+    assert.deepEqual(f.stored, { version: 2, lastRequestAt: NOW + 499000, cooldownUntil: 0 });
+    assert.equal(Object.hasOwn(await f.gate.status(), 'remaining'), false);
+  });
+
+  test('status inspection does not move the pacing timestamp or write an existing v2 state', async () => {
+    const f = fixture();
+    await f.gate.reserve();
     const before = f.stored;
-    const forecast = await f.gate.status(5);
-    const enoughAt = NOW + 2 * POLICY.minIntervalMs + POLICY.windowMs;
-    assert.equal(forecast.remaining, 2);
-    assert.equal(forecast.allowed, true, 'forecasting more capacity must not deny an otherwise permitted individual request');
-    assert.equal(forecast.capacityRetryAt, enoughAt);
-    assert.ok(forecast.capacityRetryAt > forecast.nextWindowSlotAt);
-    assert.equal(f.writes, writes);
-    assert.deepEqual(f.stored, before);
-    f.setTime(enoughAt - 1);
-    const justBefore = await f.restart().status(5);
-    assert.equal(justBefore.remaining, 4);
-    assert.equal(justBefore.capacityRetryAt, enoughAt);
-    f.setTime(enoughAt);
-    const ready = await f.restart().status(5);
-    assert.equal(ready.remaining, 5);
-    assert.equal(ready.capacityRetryAt, 0);
-    assert.equal(f.writes, writes);
-  });
-
-  test('capacity forecasts preserve pacing and reject impossible or malformed minimums', async () => {
-    const f = fixture();
-    await f.gate.reserve();
     const writes = f.writes;
-    assert.equal((await f.gate.status(5)).capacityRetryAt, NOW + POLICY.minIntervalMs);
-    for (const minimum of [-1, 121, 1.5, '5', null, NaN]) {
-      await assert.rejects(async () => f.gate.status(minimum), TrafficLimitError);
+    for (let index = 0; index < 4; index++) {
+      const status = await f.gate.status();
+      assert.equal(status.reason, 'paced');
+      assert.equal(status.retryAt, NOW + 1000);
     }
+    assert.deepEqual(f.stored, before);
     assert.equal(f.writes, writes);
   });
 
-  test('an exhausted budget pauses until the full occupied request window clears', async () => {
-    const f = fixture();
-    for (let index = 0; index < POLICY.maxRequests; index++) {
-      f.setTime(NOW + index * POLICY.minIntervalMs);
-      assert.equal((await f.gate.reserve()).allowed, true);
-    }
-    const budgetEnd = NOW + (POLICY.maxRequests - 1) * POLICY.minIntervalMs + POLICY.windowMs;
-    const writesBeforeStatus = f.writes;
-    const status = await f.gate.status();
-    assert.equal(status.reason, 'budget');
-    assert.equal(status.retryAt, budgetEnd);
-    assert.equal(status.nextWindowSlotAt, NOW + POLICY.windowMs);
-    assert.ok(status.nextWindowSlotAt < status.retryAt, 'an early window slot must not shorten the full-budget pause');
-    assert.equal((await f.gate.status(5)).capacityRetryAt, budgetEnd);
-    assert.equal(f.writes, writesBeforeStatus);
-    f.setTime(NOW + POLICY.maxRequests * POLICY.minIntervalMs);
-    const blocked = await f.gate.reserve();
-    assert.equal(blocked.allowed, false);
-    assert.equal(blocked.reason, 'budget');
-    assert.equal(blocked.remaining, 0);
-    assert.equal(blocked.retryAt, budgetEnd);
-    assert.equal(f.stored.budgetUntil, budgetEnd);
-    f.setTime(budgetEnd - 1);
-    assert.equal((await f.gate.reserve()).allowed, false);
-    f.setTime(budgetEnd);
-    const resumed = await f.gate.reserve();
-    assert.equal(resumed.allowed, true);
-    assert.equal(resumed.remaining, POLICY.maxRequests - 1);
-  });
-
-  test('recreating the gate cannot use an early expired slot to escape a saved budget pause', async () => {
-    const f = fixture();
-    for (let index = 0; index < POLICY.maxRequests; index++) {
-      f.setTime(NOW + index * POLICY.minIntervalMs);
-      await f.gate.reserve();
-    }
-    f.setTime(NOW + POLICY.maxRequests * POLICY.minIntervalMs);
-    const blocked = await f.gate.reserve();
-    f.setTime(NOW + POLICY.windowMs);
-    const restarted = f.restart();
-    const early = await restarted.reserve();
-    assert.equal(early.remaining, 1);
-    assert.equal(early.allowed, false);
-    assert.equal(early.reason, 'budget');
-    assert.equal(early.retryAt, blocked.retryAt);
-    assert.equal(early.nextWindowSlotAt, NOW + POLICY.minIntervalMs + POLICY.windowMs);
-    assert.equal((await restarted.status(1)).capacityRetryAt, blocked.retryAt);
-    assert.equal(early.cooldownUntil, 0);
-    await restarted.recordRateLimit(NOW + 3 * POLICY.windowMs);
-    const serverBlock = await restarted.status();
-    assert.equal(serverBlock.reason, 'cooldown');
-    assert.equal(serverBlock.retryAt, NOW + 3 * POLICY.windowMs);
-    assert.equal((await restarted.status(120)).capacityRetryAt, serverBlock.retryAt);
-    assert.equal(f.stored.budgetUntil, blocked.retryAt);
-  });
-
-  test('recreating the gate cannot reset pacing or the recorded budget', async () => {
+  test('recreating the gate preserves the spacing after the last reservation', async () => {
     const f = fixture();
     await f.gate.reserve();
-    const restarted = f.restart();
-    const blocked = await restarted.reserve();
+    const blocked = await f.restart().reserve();
     assert.equal(blocked.allowed, false);
     assert.equal(blocked.reason, 'paced');
-    assert.equal((await restarted.status()).remaining, POLICY.maxRequests - 1);
+    assert.equal(blocked.retryAt, NOW + 1000);
+    f.setTime(NOW + 1000);
+    assert.equal((await f.restart().reserve()).allowed, true);
   });
 
-  test('rate limiting creates a persisted cooldown of at least one hour', async () => {
+  test('a short server deadline is persisted exactly without being enlarged to an hour', async () => {
     const f = fixture();
-    await f.gate.recordRateLimit(NOW + 30 * 1000);
-    f.setTime(NOW + 30 * 60 * 1000);
-    const status = await f.restart().status();
+    const retryAt = NOW + 15000;
+    await f.gate.recordRateLimit(retryAt);
+    assert.equal(f.stored.cooldownUntil, retryAt);
+    f.setTime(retryAt - 1);
+    const blocked = await f.restart().reserve();
+    assert.equal(blocked.reason, 'cooldown');
+    assert.equal(blocked.retryAt, retryAt);
+    f.setTime(retryAt);
+    assert.equal((await f.restart().reserve()).allowed, true);
+  });
+
+  test('a longer saved server deadline cannot be shortened by later rate-limit records', async () => {
+    const f = fixture();
+    const retryAt = NOW + 7200000;
+    await f.gate.recordRateLimit(retryAt);
+    await f.gate.recordRateLimit(NOW + 5000);
+    await f.gate.recordRateLimit();
+    assert.equal((await f.restart().status()).retryAt, retryAt);
+    assert.equal(f.stored.cooldownUntil, retryAt);
+  });
+
+  test('an absent, invalid, or elapsed deadline uses only the sixty-second fallback', async () => {
+    for (const deadline of [undefined, null, 0, NOW - 1, NOW, NaN, Infinity, 'invalid']) {
+      const f = fixture();
+      const result = await f.gate.recordRateLimit(deadline);
+      assert.equal(result.reason, 'cooldown');
+      assert.equal(result.retryAt, NOW + 60000);
+      assert.equal(f.stored.cooldownUntil, NOW + 60000);
+    }
+  });
+
+  test('v1 migration removes the old local request history and budget deadline', async () => {
+    const f = fixture(legacyState());
+    const status = await f.gate.status();
+    assert.equal(status.allowed, true);
+    assert.equal(status.reason, null);
+    assert.equal(status.retryAt, 0);
+    assert.deepEqual(f.stored, { version: 2, lastRequestAt: NOW - 1000, cooldownUntil: 0 });
+    assert.equal((await f.restart().reserve()).allowed, true);
+    assert.equal(f.stored.version, 2);
+    assert.equal(Object.hasOwn(f.stored, 'requests'), false);
+    assert.equal(Object.hasOwn(f.stored, 'budgetUntil'), false);
+  });
+
+  test('v1 migration retains an existing cooldown whose original source cannot be recovered', async () => {
+    const retryAt = NOW + 7200000;
+    const f = fixture(legacyState({ cooldownUntil: retryAt }));
+    const status = await f.gate.status();
     assert.equal(status.allowed, false);
     assert.equal(status.reason, 'cooldown');
-    assert.equal(status.retryAt, NOW + POLICY.cooldownMs);
+    assert.equal(status.retryAt, retryAt);
+    assert.deepEqual(f.stored, { version: 2, lastRequestAt: NOW - 1000, cooldownUntil: retryAt });
+    const denied = await f.restart().reserve();
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.retryAt, retryAt);
+    await f.gate.recordRateLimit(NOW + 5000);
+    assert.equal(f.stored.cooldownUntil, retryAt);
   });
 
-  test('longer server Retry-After values win and later calls cannot shorten a cooldown', async () => {
-    const f = fixture();
-    const longRetryAt = NOW + 2 * POLICY.cooldownMs;
-    await f.gate.recordRateLimit(longRetryAt);
-    await f.gate.recordRateLimit(NOW + 1000);
-    assert.equal((await f.gate.status()).retryAt, longRetryAt);
-    f.setTime(NOW + POLICY.cooldownMs);
-    await f.gate.recordRateLimit(NOW);
-    assert.equal((await f.restart().status()).retryAt, longRetryAt);
-    f.setTime(longRetryAt);
-    assert.equal((await f.gate.reserve()).allowed, true);
+  test('invalid persisted timestamps cannot grant request permission', async () => {
+    for (const state of [
+      { version: 3, lastRequestAt: 0, cooldownUntil: 0 },
+      { version: 2, lastRequestAt: '0', cooldownUntil: 0 },
+      { version: 2, lastRequestAt: 0, cooldownUntil: NaN },
+      legacyState({ cooldownUntil: -1 })
+    ]) await assert.rejects(fixture(state).gate.reserve(), TrafficLimitError);
   });
 
-  test('storage errors fail closed instead of granting unrecorded requests', async () => {
+  test('storage failures cannot grant an unrecorded request or silently discard a cooldown', async () => {
     const brokenRead = new TrafficGate({ read: async () => { throw new Error('Storage unavailable'); }, write: async () => {}, now: () => NOW });
     const brokenWrite = new TrafficGate({ read: async () => undefined, write: async () => { throw new Error('Storage full'); }, now: () => NOW });
     await assert.rejects(brokenRead.reserve());
     await assert.rejects(brokenWrite.reserve());
+    await assert.rejects(brokenWrite.recordRateLimit(NOW + 15000));
   });
 });
 
-describe('content-side traffic client does not bypass the persistent guard', () => {
-  test('short pacing waits obtain a fresh reservation before allowing a request', async () => {
+describe('content-side traffic client never bypasses the shared guard', () => {
+  test('a one-second pacing wait obtains a new reservation before permitting a request', async () => {
     const messages = [];
     const waits = [];
-    let time = NOW;
     const client = createChromeTrafficClient({ runtime: { sendMessage: async message => {
       messages.push(message);
-      return { ok: true, state: messages.length === 1 ? { allowed: false, reason: 'paced', retryAt: NOW + 10000 } : { allowed: true, reason: null, retryAt: 0 } };
-    } } }, { now: () => time, delay: async ms => { waits.push(ms); time += ms; } });
+      return { ok: true, state: messages.length === 1 ? { allowed: false, reason: 'paced', retryAt: NOW + 1000 } : { allowed: true, reason: null, retryAt: 0 } };
+    } } }, { now: () => NOW, delay: async ms => { waits.push(ms); } });
     await client.beforeRequest();
-    assert.deepEqual(waits, [10000]);
+    assert.deepEqual(waits, [1000]);
     assert.deepEqual(messages.map(message => message.action), ['RESERVE_REQUEST', 'RESERVE_REQUEST']);
   });
 
-  test('cooldown and hourly-budget blocks never wait or retry automatically', async () => {
-    for (const [reason, code] of [['cooldown', 'RATE_LIMIT'], ['budget', 'REQUEST_BUDGET']]) {
-      let messages = 0;
-      let waits = 0;
-      const client = createChromeTrafficClient({ runtime: { sendMessage: async () => {
-        messages++;
-        return { ok: true, state: { allowed: false, reason, retryAt: NOW + 3600000 } };
-      } } }, { now: () => NOW, delay: async () => { waits++; } });
-      await assert.rejects(client.beforeRequest(), error => error instanceof TrafficLimitError && error.code === code && error.retryAt === NOW + 3600000);
-      assert.equal(messages, 1);
-      assert.equal(waits, 0);
-    }
+  test('a saved server cooldown fails without waiting or retrying automatically', async () => {
+    let messages = 0;
+    let waits = 0;
+    const client = createChromeTrafficClient({ runtime: { sendMessage: async () => {
+      messages++;
+      return { ok: true, state: { allowed: false, reason: 'cooldown', retryAt: NOW + 15000 } };
+    } } }, { now: () => NOW, delay: async () => { waits++; } });
+    await assert.rejects(client.beforeRequest(), error => error instanceof TrafficLimitError && error.code === 'RATE_LIMIT' && error.retryAt === NOW + 15000);
+    assert.equal(messages, 1);
+    assert.equal(waits, 0);
   });
 
-  test('cancellation during a pacing wait prevents another reservation', async () => {
+  test('cancellation during pacing prevents another reservation', async () => {
     const controller = new AbortController();
     let messages = 0;
     const client = createChromeTrafficClient({ runtime: { sendMessage: async () => {
       messages++;
-      return { ok: true, state: { allowed: false, reason: 'paced', retryAt: NOW + 10000 } };
+      return { ok: true, state: { allowed: false, reason: 'paced', retryAt: NOW + 1000 } };
     } } }, { now: () => NOW, delay: async (_ms, signal) => {
       assert.equal(signal, controller.signal);
       controller.abort();
@@ -258,9 +209,10 @@ describe('content-side traffic client does not bypass the persistent guard', () 
     assert.equal(messages, 0);
   });
 
-  test('missing or failed guard messaging cannot grant permission', async () => {
+  test('missing, malformed, failed, or obsolete guard responses never grant permission', async () => {
     assert.throws(() => createChromeTrafficClient({}), TrafficLimitError);
-    for (const reply of [undefined, { ok: false }, { ok: true, state: { allowed: true } }, { ok: true, state: { allowed: 'yes', retryAt: 0 } }]) {
+    for (const reply of [undefined, { ok: false }, { ok: true, state: { allowed: true } },
+      { ok: true, state: { allowed: 'yes', retryAt: 0 } }, { ok: true, state: { allowed: false, reason: 'budget', retryAt: NOW + 3600000 } }]) {
       const client = createChromeTrafficClient({ runtime: { sendMessage: async () => reply } });
       await assert.rejects(client.beforeRequest(), TrafficLimitError);
     }
@@ -268,19 +220,17 @@ describe('content-side traffic client does not bypass the persistent guard', () 
     await assert.rejects(disconnected.beforeRequest(), TrafficLimitError);
   });
 
-  test('status and rate-limit recording use their dedicated messages without reserving a request', async () => {
+  test('status and rate-limit recording use their dedicated messages without requesting a reservation', async () => {
     const messages = [];
     const client = createChromeTrafficClient({ runtime: { sendMessage: async message => {
       messages.push(message);
-      return { ok: true, state: { allowed: false, reason: 'cooldown', retryAt: NOW + 3600000 } };
+      return { ok: true, state: { allowed: false, reason: 'cooldown', retryAt: NOW + 15000 } };
     } } });
     await client.status();
-    await client.status(37);
-    await client.recordRateLimit(NOW + 3600000);
+    await client.recordRateLimit(NOW + 15000);
     assert.deepEqual(messages, [
-      { channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE', minimumRemaining: 0 },
-      { channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE', minimumRemaining: 37 },
-      { channel: 'project-keeper-traffic', action: 'RATE_LIMIT', retryAt: NOW + 3600000 }
+      { channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE' },
+      { channel: 'project-keeper-traffic', action: 'RATE_LIMIT', retryAt: NOW + 15000 }
     ]);
   });
 });

@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, '..');
 const backgroundSource = fs.readFileSync(path.join(root, 'background.js'), 'utf8');
 const contentSource = fs.readFileSync(path.join(root, 'content.js'), 'utf8');
 const ID = 'abcdefghijklmnopabcdefghijklmnop';
-const CLIENT_VERSION = '1.4.0';
+const CLIENT_VERSION = '1.6.0';
 const extensionURL = resource => `chrome-extension://${ID}/${resource.replace(/^\/+/, '')}`;
 const plain = value => JSON.parse(JSON.stringify(value));
 
@@ -57,11 +57,9 @@ function contentFixture(options = {}) {
   let engine;
   let constructors = 0;
   class FakeEngine {
-    constructor(value) { constructors++; engineOptions = value; engine = this; this.state = { version: CLIENT_VERSION, phase: 'idle', records: [], completedScan: false }; }
+    constructor(value) { constructors++; engineOptions = value; engine = this; this.state = { version: CLIENT_VERSION, phase: 'idle', records: [], scanComplete: false, completedScan: false }; }
     startScan(value) { calls.push({ action: 'START_SCAN', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
-    startContinue(value) { calls.push({ action: 'CONTINUE_SCAN', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
     startRefreshReview(value) { calls.push({ action: 'REFRESH_REVIEW', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
-    finishReview() { calls.push({ action: 'REVIEW_CHECKED' }); if (options.commandError) throw options.commandError; this.state.phase = 'ready'; }
     startDelete(value) { calls.push({ action: 'DELETE', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'deleting'; }
     resumeScan() { calls.push({ action: 'RESUME_SCAN' }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
     cancel() { calls.push({ action: 'CANCEL' }); this.state.phase = 'stopping'; }
@@ -157,7 +155,7 @@ describe('service-worker request allocation is shared and restricted', () => {
     assert.equal(first.response.state.allowed, true);
     assert.equal(second.response.state.allowed, false);
     assert.equal(second.response.state.reason, 'paced');
-    assert.equal(second.response.state.remaining, 119);
+    assert.equal(second.response.state.retryAt, first.response.state.nextRequestAt);
   });
 
   test('foreign extensions, other sites, frames, and review pages cannot reserve traffic', async () => {
@@ -180,22 +178,23 @@ describe('service-worker request allocation is shared and restricted', () => {
     for (let count = 0; count < 3; count++) {
       const result = await f.message({ channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE' }, reviewSender);
       assert.equal(result.response.ok, true);
-      assert.equal(result.response.state.used, 0);
+      assert.equal(result.response.state.allowed, true);
+      assert.equal(result.response.state.cooldownUntil, 0);
     }
     const mutation = await f.message({ channel: 'project-keeper-traffic', action: 'RATE_LIMIT', retryAt: Date.now() + 7200000 }, reviewSender);
     assert.equal(mutation.response, undefined);
     assert.deepEqual(f.storage, {});
   });
 
-  test('the worker forwards a requested capacity forecast without spending or changing saved requests', async () => {
+  test('the worker reports shared pacing without changing the saved request timestamp', async () => {
     const f = backgroundFixture();
     const reserved = await f.message({ channel: 'project-keeper-traffic', action: 'RESERVE_REQUEST' }, contentSender);
-    assert.equal(reserved.response.state.remaining, 119);
+    assert.equal(reserved.response.state.allowed, true);
     const before = plain(f.storage);
-    const result = await f.message({ channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE', minimumRemaining: 120 }, reviewSender);
+    const result = await f.message({ channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE' }, reviewSender);
     assert.equal(result.response.ok, true);
-    assert.equal(result.response.state.used, 1);
-    assert.equal(result.response.state.capacityRetryAt, reserved.response.state.nextWindowSlotAt);
+    assert.equal(result.response.state.reason, 'paced');
+    assert.equal(result.response.state.retryAt, reserved.response.state.nextRequestAt);
     assert.deepEqual(f.storage, before);
   });
 
@@ -208,7 +207,7 @@ describe('service-worker request allocation is shared and restricted', () => {
     assert.equal(later.response.state.allowed, false);
     assert.equal(later.response.state.reason, 'cooldown');
     assert.equal(later.response.state.retryAt, retryAt);
-    assert.equal(later.response.state.used, 0);
+    assert.equal(later.response.state.cooldownUntil, retryAt);
   });
 });
 
@@ -237,11 +236,11 @@ describe('content-script control boundary', () => {
     assert.equal(f.calls.length, 0);
   });
 
-  test('forwards scan protection choices, explicit resume, exact deletion approval and cancel commands', () => {
+  test('forwards scan choices, resume, all selected IDs and review identity without a phrase or cap', () => {
     const f = contentFixture();
     assert.equal(f.message({ channel: 'project-keeper', action: 'START_SCAN', clientVersion: CLIENT_VERSION, includeArchived: true, minAgeDays: 60, keepPinned: false, keepProjects: true }).responses[0].ok, true);
     assert.equal(f.message({ channel: 'project-keeper', action: 'RESUME_SCAN', clientVersion: CLIENT_VERSION }).responses[0].ok, true);
-    const approval = { ids: ['00000000-0000-4000-8000-000000000001'], scanId: 'scan-1', confirmation: 'DELETE 1' };
+    const approval = { ids: Array.from({ length: 167 }, (_, index) => `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`), scanId: 'scan-1' };
     assert.equal(f.message({ channel: 'project-keeper', action: 'DELETE', clientVersion: CLIENT_VERSION, ...approval }).responses[0].ok, true);
     assert.equal(f.message({ channel: 'project-keeper', action: 'CANCEL' }).responses[0].ok, true);
     assert.deepEqual(f.calls, [
@@ -252,21 +251,25 @@ describe('content-script control boundary', () => {
     ]);
   });
 
-  test('Continue carries only the reviewed scan identity and Review Checked carries no deletion approval', () => {
+  test('removed continuation and partial-review commands cannot authorize an incomplete inventory', () => {
     const f = contentFixture();
-    const extra = { ids: ['injected-selection'], confirmation: 'DELETE 1', keepPinned: false, keepProjects: false };
-    const continued = f.message({ channel: 'project-keeper', action: 'CONTINUE_SCAN', clientVersion: CLIENT_VERSION, scanId: 'reviewed-scan-42', ...extra });
-    assert.equal(continued.responses[0].ok, true);
-    const reviewed = f.message({ channel: 'project-keeper', action: 'REVIEW_CHECKED', clientVersion: CLIENT_VERSION, ...extra });
-    assert.equal(reviewed.responses[0].ok, true);
-    assert.deepEqual(f.calls, [{ action: 'CONTINUE_SCAN', args: { scanId: 'reviewed-scan-42' } }, { action: 'REVIEW_CHECKED' }]);
+    for (const clientVersion of [CLIENT_VERSION, '1.4.0', '1.3.0', undefined]) {
+      for (const action of ['CONTINUE_SCAN', 'REVIEW_CHECKED']) {
+        const result = f.message({ channel: 'project-keeper', action, clientVersion,
+          scanId: 'incomplete-scan', ids: ['injected-selection'], scanComplete: true });
+        assert.equal(result.responses[0].ok, false);
+        assert.match(result.responses[0].error, /unknown operation/i);
+      }
+    }
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.engine.state.scanComplete, false);
   });
 
   test('refreshing checked chats forwards only the reviewed identity and cannot imply continued scanning or deletion', () => {
     const f = contentFixture();
     const result = f.message({ channel: 'project-keeper', action: 'REFRESH_REVIEW', clientVersion: CLIENT_VERSION,
-      scanId: 'checked-review-42', ids: ['injected-selection'], confirmation: 'DELETE 1',
-      keepPinned: false, keepProjects: false, minAgeDays: 0, scanRetryAt: 0, retryAt: 0 });
+      scanId: 'checked-review-42', ids: ['injected-selection'],
+      keepPinned: false, keepProjects: false, minAgeDays: 0, scanComplete: true, inventoryComplete: true, retryAt: 0 });
     assert.equal(result.responses[0].ok, true);
     assert.deepEqual(f.calls, [{ action: 'REFRESH_REVIEW', args: { scanId: 'checked-review-42' } }]);
   });
@@ -309,18 +312,18 @@ describe('content-script control boundary', () => {
   });
 
   test('engine validation errors are returned as failed commands', () => {
-    const f = contentFixture({ commandError: new SafetyError('Confirmation does not match', 'CONFIRMATION') });
+    const f = contentFixture({ commandError: new SafetyError('The review is no longer current', 'STALE') });
     const result = f.message({ channel: 'project-keeper', action: 'DELETE', clientVersion: CLIENT_VERSION });
-    assert.deepEqual(result.responses, [{ ok: false, error: 'Confirmation does not match', errorCode: 'CONFIRMATION', retryAt: null }]);
+    assert.deepEqual(result.responses, [{ ok: false, error: 'The review is no longer current', errorCode: 'STALE', retryAt: null }]);
   });
 
   test('old, missing, and unexpected client versions cannot change scan, review or deletion state', () => {
     const f = contentFixture();
-    for (const clientVersion of [undefined, null, '1.0.0', '1.1.0', '1.1.1', '1.1.2', '1.2.0', '1.3.0', '1.1', '9.9.9', 1.1]) {
-      for (const action of ['START_SCAN', 'CONTINUE_SCAN', 'REFRESH_REVIEW', 'REVIEW_CHECKED', 'RESUME_SCAN', 'DELETE']) {
+    for (const clientVersion of [undefined, null, '1.0.0', '1.1.0', '1.1.1', '1.1.2', '1.2.0', '1.3.0', '1.4.0', '1.5.0', '1.1', '9.9.9', 1.1]) {
+      for (const action of ['START_SCAN', 'REFRESH_REVIEW', 'RESUME_SCAN', 'DELETE']) {
         const result = f.message({ channel: 'project-keeper', action, clientVersion });
         assert.equal(result.responses[0].ok, false);
-        assert.match(result.responses[0].error, /updated|1\.4\.0/i);
+        assert.match(result.responses[0].error, /updated|1\.6\.0/i);
       }
     }
     assert.equal(f.calls.length, 0);
@@ -337,8 +340,8 @@ describe('content-script control boundary', () => {
 
   test('deletion messages cannot replace the engine’s reviewed age or protection policy', () => {
     const f = contentFixture();
-    const approval = { ids: ['00000000-0000-4000-8000-000000000001'], scanId: 'scan-1', confirmation: 'DELETE 1' };
-    const result = f.message({ channel: 'project-keeper', action: 'DELETE', clientVersion: CLIENT_VERSION, ...approval, minAgeDays: 0, cutoffAt: '9999-01-01T00:00:00Z', keepPinned: false, keepProjects: false });
+    const approval = { ids: ['00000000-0000-4000-8000-000000000001'], scanId: 'scan-1' };
+    const result = f.message({ channel: 'project-keeper', action: 'DELETE', clientVersion: CLIENT_VERSION, ...approval, minAgeDays: 0, cutoffAt: '9999-01-01T00:00:00Z', keepPinned: false, keepProjects: false, confirmation: 'obsolete phrase', confirmed: true });
     assert.equal(result.responses[0].ok, true);
     assert.deepEqual(f.calls, [{ action: 'DELETE', args: approval }]);
   });

@@ -19,7 +19,7 @@ const deferred = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
-const budgetError = (retryAt = NOW + 60 * 60 * 1000) => Object.assign(new ApiError('Local request allowance is exhausted', 'REQUEST_BUDGET'), { requestSent: false, retryAt });
+const rateError = (retryAt = NOW + 60000) => Object.assign(new ApiError('ChatGPT cooldown', 'RATE_LIMIT', 429), { requestSent: false, retryAt });
 
 function fixture(options = {}) {
   const calls = [];
@@ -28,27 +28,18 @@ function fixture(options = {}) {
   const api = {
     token: 'mock-session-token',
     capacityCalls: 0,
-    capacityArguments: [],
-    capacity: options.capacity || { allowed: true, reason: null, remaining: 120, retryAt: 0, nextWindowSlotAt: 0, projectRequests: 1 },
     normal: options.normal || [row(A), row(B)],
     archived: options.archived || [],
     projects: options.projects || { ids: new Set(), records: [] },
     details: new Map((options.normal || [row(A), row(B)]).map(record => [record.id, { ...record }])),
-    async connect() { calls.push({ action: 'connect' }); },
+    async connect(options) { calls.push({ action: 'connect' }); if (api.onConnect) await api.onConnect(options); },
     publicAccount() { return { id: 'account-personal', label: 'Personal workspace', email: 'test@example.invalid' }; },
     assertContext() { if (api.contextError) throw api.contextError; },
-    async checkIdentity() { calls.push({ action: 'identity' }); if (api.onIdentity) await api.onIdentity(); api.assertContext(); },
-    async listProjectConversations() { calls.push({ action: 'projects' }); return api.onProjects ? api.onProjects() : api.projects; },
-    async listConversations({ archived }) { calls.push({ action: 'list', archived }); return archived ? api.archived : api.normal; },
+    async checkIdentity(options) { calls.push({ action: 'identity' }); if (api.onIdentity) await api.onIdentity(options); api.assertContext(); },
+    async listProjectConversations(options) { calls.push({ action: 'projects' }); return api.onProjects ? api.onProjects(options) : api.projects; },
+    async listConversations(options) { calls.push({ action: 'list', archived: options.archived }); return api.onList ? api.onList(options) : options.archived ? api.archived : api.normal; },
     async getConversation(id, options) { calls.push({ action: 'get', id }); return api.onGet ? api.onGet(id, options) : api.details.get(id); },
-    async requestCapacity(minimumRemaining) {
-      api.capacityCalls++;
-      api.capacityArguments.push(minimumRemaining);
-      const capacity = api.onCapacity ? await api.onCapacity(minimumRemaining) : { ...api.capacity };
-      const slotsAt = capacity.remaining >= (minimumRemaining ?? 0) ? 0 : capacity.nextWindowSlotAt;
-      const blockedAt = ['paced', 'cooldown', 'budget'].includes(capacity.reason) ? capacity.retryAt : 0;
-      return { capacityRetryAt: Math.max(slotsAt, blockedAt), ...capacity };
-    },
+    async requestCapacity() { api.capacityCalls++; throw new Error('Inventory reviews must not request scan capacity.'); },
     async deleteConversation(id, options) {
       if (api.onSubmitGate) await api.onSubmitGate(id, options);
       if (options?.signal?.aborted) throw Object.assign(new Error('Canceled'), { name: 'AbortError' });
@@ -63,9 +54,6 @@ function fixture(options = {}) {
     api,
     now: () => time,
     randomId: () => `scan-${++sequence}`,
-    delay: options.delay || (async (_ms, signal) => {
-      if (signal?.aborted) throw Object.assign(new Error('Canceled'), { name: 'AbortError' });
-    }),
     withLock: options.withLock || (async callback => callback())
   });
   return {
@@ -74,9 +62,8 @@ function fixture(options = {}) {
     patches: () => calls.filter(call => call.action === 'patch'),
     record: id => engine.state.records.find(record => record.id === id),
     async scan(includeArchived = false, minAgeDays = 30, rules = {}) { engine.startScan({ includeArchived, minAgeDays, ...rules }); await engine.job; return engine.state; },
-    async continueReview() { engine.startContinue({ scanId: engine.state.scanId }); await engine.job; return engine.state; },
     async refreshReview() { engine.startRefreshReview({ scanId: engine.state.scanId }); await engine.job; return engine.state; },
-    async remove(ids = [A]) { engine.startDelete({ ids, scanId: engine.state.scanId, confirmation: `DELETE ${ids.length}` }); await engine.job; return engine.state; }
+    async remove(ids = [A]) { engine.startDelete({ ids, scanId: engine.state.scanId }); await engine.job; return engine.state; }
   };
 }
 
@@ -93,7 +80,7 @@ describe('read-only scan and deletion eligibility', () => {
     for (const id of [B, C, E]) assert.equal(f.record(id).classification, 'protected');
     assert.equal(f.record(D).classification, 'unverified');
     assert.equal(f.patches().length, 0);
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), [A]);
+    assert.deepEqual(f.calls.filter(call => call.action === 'get'), []);
   });
 
   test('archived chats are excluded by default and only included on explicit opt-in', async () => {
@@ -113,25 +100,24 @@ describe('read-only scan and deletion eligibility', () => {
     await f.scan();
     assert.equal(f.engine.state.phase, 'error');
     assert.equal(f.engine.state.completedScan, false);
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: 'scan-1', confirmation: 'DELETE 1' }), error => error.code === 'STALE');
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: 'scan-1' }), error => error.code === 'STALE');
     assert.equal(f.patches().length, 0);
   });
 
-  test('a partial detail scan cannot authorize already-classified chats', async () => {
+  test('a failed final identity check cannot authorize already-classified inventory rows', async () => {
     const f = fixture();
-    f.api.onGet = async id => {
-      if (id === B) throw new ApiError('Rate limited', 'RATE_LIMIT', 429);
-      return f.api.details.get(id);
-    };
+    f.api.onIdentity = async () => { throw new ApiError('Signed-in user changed', 'ACCOUNT'); };
     await f.scan();
     assert.equal(f.record(A).classification, 'eligible');
     assert.equal(f.engine.state.phase, 'error');
     assert.equal(f.engine.state.completedScan, false);
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), error => error.code === 'STALE');
+    assert.equal(f.engine.state.scanComplete, false);
+    assert.equal(f.engine.state.inventoryComplete, false);
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId }), error => error.code === 'STALE');
     assert.equal(f.patches().length, 0);
   });
 
-  test('one unavailable chat is unverified while other verifiable chats remain reviewable', async () => {
+  test('an unavailable selected chat is skipped while another selected chat can be deleted', async () => {
     const f = fixture();
     f.api.onGet = async id => {
       if (id === B) throw new ApiError('No longer available', 'NOT_FOUND', 404);
@@ -139,8 +125,12 @@ describe('read-only scan and deletion eligibility', () => {
     };
     await f.scan();
     assert.equal(f.engine.state.phase, 'ready');
+    assert.equal(f.record(B).classification, 'eligible');
+    await f.remove([A, B]);
     assert.equal(f.record(B).classification, 'unverified');
+    assert.equal(f.record(B).result, 'skipped');
     assert.equal(f.record(A).classification, 'eligible');
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
   });
 
   test('normal and archived overlap keeps the conflicting chat without aborting unrelated review', async () => {
@@ -153,16 +143,382 @@ describe('read-only scan and deletion eligibility', () => {
     assert.equal(f.record(A).archived, true);
     assert.equal(f.record(B).classification, 'eligible');
     assert.match(f.engine.state.historyNotice, /overlapping|conflicting/i);
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), error => error.code === 'SELECTION');
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId }), error => error.code === 'SELECTION');
     assert.equal(f.patches().length, 0);
   });
 });
 
+describe('one complete inventory review covers every returned chat', () => {
+  test('167 matching chats are all eligible in one scan with no detail or capacity requests', async () => {
+    const rows = Array.from({ length: 167 }, (_, index) => row(idFor(index + 1)));
+    const f = fixture({ normal: rows });
+    f.api.onGet = async () => { throw new Error('A scan must not fetch conversation details.'); };
+    await f.scan();
+    assert.equal(f.engine.state.phase, 'ready');
+    assert.equal(f.engine.state.inventoryComplete, true);
+    assert.equal(f.engine.state.scanComplete, true);
+    assert.equal(f.engine.state.completedScan, true);
+    assert.equal(f.engine.state.reviewReason, 'complete');
+    assert.equal(f.engine.state.records.length, 167);
+    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 167);
+    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.engine.state.records.some(record => record.classification === 'pending'), false);
+    assert.equal(f.api.capacityCalls, 0);
+    assert.deepEqual(f.calls.map(call => call.action), ['connect', 'projects', 'list', 'identity']);
+    assert.equal(f.patches().length, 0);
+    for (const record of f.engine.state.records) assert.match(record.reason, /loaded chat list.*before deletion/i);
+    assert.equal(typeof f.engine.startContinue, 'undefined');
+    assert.equal(typeof f.engine.finishReview, 'undefined');
+    assert.equal(Object.hasOwn(f.engine.state, 'scanRetryAt'), false);
+    assert.equal(Object.hasOwn(f.engine.state, 'deletionBatchLimit'), false);
+    f.api.onGet = null;
+    const selected = [idFor(2), idFor(80), idFor(167)];
+    await f.remove(selected);
+    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), selected);
+    assert.deepEqual(f.patches().map(call => call.id), selected);
+    assert.equal(f.api.capacityCalls, 0);
+  });
+
+  test('the full inventory separates actual exclusions from missing safety metadata without a detail GET', async () => {
+    const unknownPin = row(idFor(6)); delete unknownPin.pinned_time;
+    const unknownProject = row(idFor(7)); delete unknownProject.gizmo_id; delete unknownProject.conversation_template_id;
+    const f = fixture({ normal: [row(A), row(B, { is_starred: true }), row(C), row(D, { gizmo_id: 'g-custom-gpt' }), row(E, { update_time: NOW - DAY }), unknownPin, unknownProject, row(idFor(8), { update_time: null }), row(idFor(9), { is_visible: false })], projects: { ids: new Set([C]), records: [row(C, { gizmo_id: 'g-p-project' })] } });
+    await f.scan();
+    assert.equal(f.engine.state.scanComplete, true);
+    assert.equal(f.engine.state.records.length, 9);
+    assert.equal(f.record(A).classification, 'eligible');
+    for (const id of [B, C, D, E, idFor(9)]) assert.equal(f.record(id).classification, 'protected');
+    for (const id of [idFor(6), idFor(7), idFor(8)]) assert.equal(f.record(id).classification, 'unverified');
+    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.calls.some(call => call.action === 'get'), false);
+    assert.equal(f.api.capacityCalls, 0);
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('a usable review requires full-scan completion and no unclassified or pending row', async () => {
+    const f = fixture();
+    assert.throws(() => f.engine.completeReview('complete'), error => error.code === 'STALE');
+    await f.scan();
+    const scanId = f.engine.state.scanId;
+    f.record(A).classification = 'pending';
+    assert.throws(() => f.engine.completeReview('complete'), error => error.code === 'INCOMPLETE');
+    assert.equal(f.engine.state.scanId, scanId);
+    f.record(A).classification = 'eligible';
+    f.engine.state.scanComplete = false;
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId }), error => error.code === 'STALE');
+    assert.equal(f.patches().length, 0);
+  });
+});
+
+describe('all selected eligible chats run in one sequential deletion operation', () => {
+  test('all 167 matching chats are deleted exactly once without a typed phrase or count cap', async () => {
+    const rows = Array.from({ length: 167 }, (_, index) => row(idFor(index + 1)));
+    const f = fixture({ normal: rows });
+    await f.scan();
+    const selected = rows.map(record => record.id).reverse();
+    const before = f.calls.length;
+    let activeMutations = 0;
+    let peakMutations = 0;
+    let confirmed = 0;
+    f.api.onIdentity = async () => { assert.equal(activeMutations, 0); };
+    f.api.onGet = async id => {
+      assert.equal(activeMutations, 0);
+      return f.api.details.get(id);
+    };
+    f.api.onDelete = async () => {
+      activeMutations++;
+      peakMutations = Math.max(peakMutations, activeMutations);
+      assert.equal(f.engine.mutating, true);
+      await new Promise(resolve => setImmediate(resolve));
+      confirmed++;
+      activeMutations--;
+      return true;
+    };
+    f.engine.startDelete({ ids: selected, scanId: f.engine.state.scanId });
+    assert.equal(f.engine.state.progress.total, 167);
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'done');
+    assert.equal(f.engine.state.operationCompleted, true);
+    assert.equal(f.engine.state.completedScan, false);
+    assert.equal(confirmed, 167);
+    assert.equal(peakMutations, 1);
+    assert.deepEqual(f.patches().map(call => call.id), selected);
+    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), selected);
+    assert.equal(f.calls.slice(before).filter(call => call.action === 'identity').length, 168);
+    assert.equal(f.calls.slice(before).filter(call => call.action === 'projects').length, 1);
+    assert.equal(f.engine.state.records.every(record => record.result === 'deleted'), true);
+    assert.equal(f.engine.state.progress.current, 167);
+    assert.equal(f.engine.state.progress.total, 167);
+    assert.match(f.engine.state.progress.message, /all 167 selected chats: 167 deleted, 0 kept/i);
+  });
+
+  test('an invalid final selection rejects the whole large operation before any account request', async () => {
+    const rows = Array.from({ length: 167 }, (_, index) => row(idFor(index + 1)));
+    const f = fixture({ normal: [...rows, row(idFor(168), { is_starred: true })] });
+    await f.scan();
+    const selected = rows.map(record => record.id);
+    const before = f.calls.length;
+    for (const invalidLast of [idFor(168), idFor(169), selected[0]]) {
+      assert.throws(() => f.engine.startDelete({ ids: [...selected, invalidLast], scanId: f.engine.state.scanId }), error => error.code === 'SELECTION');
+    }
+    assert.equal(f.engine.state.phase, 'ready');
+    assert.equal(f.engine.state.completedScan, true);
+    assert.equal(f.calls.length, before);
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('pin and Project changes later in a large selection are kept while other selected chats finish', async () => {
+    const rows = Array.from({ length: 167 }, (_, index) => row(idFor(index + 1)));
+    const f = fixture({ normal: rows });
+    await f.scan();
+    f.api.onDelete = async id => {
+      if (id === idFor(1)) {
+        f.api.details.set(idFor(80), row(idFor(80), { is_starred: true }));
+        f.api.details.set(idFor(120), row(idFor(120), { gizmo_id: 'g-p-new-project' }));
+      }
+      return true;
+    };
+    await f.remove(rows.map(record => record.id));
+    const kept = new Set([idFor(80), idFor(120)]);
+    assert.deepEqual(f.patches().map(call => call.id), rows.filter(record => !kept.has(record.id)).map(record => record.id));
+    for (const id of kept) {
+      assert.equal(f.record(id).classification, 'protected');
+      assert.equal(f.record(id).result, 'skipped');
+    }
+    assert.equal(f.engine.state.operationCompleted, true);
+    assert.equal(f.engine.state.progress.current, 167);
+    assert.equal(f.engine.state.records.filter(record => record.result === 'deleted').length, 165);
+  });
+
+  test('a signed-in user switch after ten deletions stops the remaining selected chats', async () => {
+    const rows = Array.from({ length: 27 }, (_, index) => row(idFor(index + 1)));
+    const f = fixture({ normal: rows });
+    await f.scan();
+    let identities = 0;
+    f.api.onIdentity = async () => {
+      if (++identities === 12) throw new ApiError('Signed-in user changed', 'ACCOUNT');
+    };
+    await f.remove(rows.map(record => record.id));
+    assert.equal(f.engine.state.phase, 'error');
+    assert.equal(f.engine.state.errorCode, 'ACCOUNT');
+    assert.equal(f.engine.state.operationCompleted, false);
+    assert.deepEqual(f.patches().map(call => call.id), rows.slice(0, 10).map(record => record.id));
+    assert.equal(f.record(idFor(11)).result, 'failed');
+    assert.equal(f.record(idFor(27)).result, null);
+    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
+  });
+});
+
+describe('inventory and final-identity waits never publish partial scans', () => {
+  test('incomplete inventories cannot set either completion flag', async () => {
+    for (const fail of [
+      f => { f.api.projects = { ids: new Set(), records: [row(A)] }; },
+      f => { f.api.onList = async () => null; }
+    ]) {
+      const f = fixture();
+      fail(f);
+      await f.scan();
+      assert.equal(f.engine.state.phase, 'error');
+      assert.equal(f.engine.state.inventoryComplete, false);
+      assert.equal(f.engine.state.scanComplete, false);
+      assert.equal(f.engine.state.completedScan, false);
+      assert.equal(f.engine.state.scanId, null);
+      assert.equal(f.calls.some(call => call.action === 'get'), false);
+      assert.equal(f.patches().length, 0);
+    }
+  });
+
+  test('a server cooldown at the final identity check waits for explicit resume before completing the scan', async () => {
+    const entered = deferred();
+    const f = fixture();
+    const error = rateError();
+    let resumed = false;
+    f.api.onIdentity = async ({ signal }) => {
+      const pause = f.api.onScanPause(error, signal);
+      entered.resolve();
+      await pause;
+      resumed = true;
+    };
+    f.engine.startScan();
+    await entered.promise;
+    assert.equal(f.engine.state.phase, 'paused');
+    assert.equal(f.engine.state.records.length, 2);
+    assert.equal(f.record(A).classification, 'eligible');
+    assert.equal(f.engine.state.inventoryComplete, false);
+    assert.equal(f.engine.state.scanComplete, false);
+    assert.equal(f.engine.state.completedScan, false);
+    assert.equal(f.engine.state.scanId, null);
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: 'none' }), failure => failure.code === 'BUSY');
+    assert.throws(() => f.engine.resumeScan(), failure => failure.code === 'COOLDOWN');
+    f.setTime(error.retryAt);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(resumed, false);
+    assert.equal(f.engine.state.phase, 'paused');
+    f.engine.resumeScan();
+    await f.engine.job;
+    assert.equal(resumed, true);
+    assert.equal(f.engine.state.phase, 'ready');
+    assert.equal(f.engine.state.inventoryComplete, true);
+    assert.equal(f.engine.state.scanComplete, true);
+    assert.equal(f.engine.state.completedScan, true);
+    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.calls.some(call => call.action === 'get'), false);
+    assert.equal(f.api.capacityCalls, 0);
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('a history pause resumes the same inventory operation without publishing or replaying it', async () => {
+    const entered = deferred();
+    const f = fixture();
+    const error = rateError();
+    f.api.onList = async ({ signal }) => {
+      const pause = f.api.onScanPause(error, signal);
+      entered.resolve();
+      await pause;
+      return f.api.normal;
+    };
+    f.engine.startScan();
+    const job = f.engine.job;
+    await entered.promise;
+    assert.equal(f.engine.state.records.length, 0);
+    assert.equal(f.engine.state.scanComplete, false);
+    assert.equal(f.engine.state.completedScan, false);
+    f.setTime(error.retryAt);
+    f.engine.resumeScan();
+    assert.equal(f.engine.job, job);
+    await job;
+    assert.equal(f.engine.state.scanComplete, true);
+    assert.deepEqual(f.calls.map(call => call.action), ['connect', 'projects', 'list', 'identity']);
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('canceling a paused inventory releases the wait without leaving an approval', async () => {
+    const entered = deferred();
+    const f = fixture();
+    f.api.onList = async ({ signal }) => {
+      const pause = f.api.onScanPause(rateError(), signal);
+      entered.resolve();
+      await pause;
+      return f.api.normal;
+    };
+    f.engine.startScan();
+    await entered.promise;
+    f.engine.cancel();
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'idle');
+    assert.equal(f.engine.state.inventoryComplete, false);
+    assert.equal(f.engine.state.scanComplete, false);
+    assert.equal(f.engine.state.completedScan, false);
+    assert.equal(f.engine.pendingScanPause, null);
+    assert.throws(() => f.engine.startRefreshReview({ scanId: 'missing' }), error => error.code === 'STALE');
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('cancellation at the final identity response still prevents scan completion', async () => {
+    const f = fixture();
+    f.api.onIdentity = async () => { f.engine.cancel(); };
+    await f.scan();
+    assert.equal(f.engine.state.phase, 'idle');
+    assert.equal(f.engine.state.inventoryComplete, false);
+    assert.equal(f.engine.state.scanComplete, false);
+    assert.equal(f.engine.state.completedScan, false);
+    assert.equal(f.engine.state.scanId, null);
+    assert.equal(f.patches().length, 0);
+  });
+});
+
+describe('approval renewal preserves the complete inventory', () => {
+  test('refresh renews all 167 matches using only identity verification and frozen rules', async () => {
+    const f = fixture({ normal: Array.from({ length: 167 }, (_, index) => row(idFor(index + 1))) });
+    await f.scan();
+    const scanId = f.engine.state.scanId;
+    const records = f.engine.state.records;
+    const policy = f.engine.policy;
+    f.setTime(NOW + 31 * 60 * 1000);
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId }), error => error.code === 'STALE');
+    const before = f.calls.length;
+    f.engine.startRefreshReview({ scanId, keepPinned: false, keepProjects: false, minAgeDays: 0 });
+    await f.engine.job;
+    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
+    assert.equal(f.engine.state.records, records);
+    assert.equal(f.engine.policy, policy);
+    assert.notEqual(f.engine.state.scanId, scanId);
+    assert.equal(f.engine.state.reviewExpiresAt, NOW + 61 * 60 * 1000);
+    assert.equal(f.engine.state.reviewReason, 'refreshed');
+    assert.equal(f.engine.state.scanComplete, true);
+    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 167);
+    assert.equal(f.api.capacityCalls, 0);
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('a healthy deletion can renew the saved inventory without reusing its consumed approval', async () => {
+    const f = fixture();
+    await f.scan();
+    const firstScan = f.engine.state.scanId;
+    await f.remove([A]);
+    assert.equal(f.engine.state.scanComplete, true);
+    assert.equal(f.engine.state.completedScan, false);
+    const before = f.calls.length;
+    await f.refreshReview();
+    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
+    assert.notEqual(f.engine.state.scanId, firstScan);
+    assert.equal(f.record(A).result, 'deleted');
+    assert.equal(f.record(B).classification, 'eligible');
+    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: firstScan }), error => error.code === 'STALE');
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId }), error => error.code === 'SELECTION');
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
+    await f.remove([B]);
+    assert.deepEqual(f.patches().map(call => call.id), [A, B]);
+  });
+
+  test('refresh still requires the correct account, token, complete scan, and frozen rules', async () => {
+    for (const tamper of [
+      f => { f.api.token = null; },
+      f => { f.engine.state.scanComplete = false; },
+      f => { f.engine.state.inventoryComplete = false; },
+      f => { f.api.publicAccount = () => ({ id: 'different-account' }); },
+      f => { f.engine.policy = { ...f.engine.policy }; }
+    ]) {
+      const f = fixture();
+      await f.scan();
+      const before = f.calls.length;
+      assert.throws(() => f.engine.startRefreshReview({ scanId: 'wrong' }), error => error.code === 'STALE');
+      tamper(f);
+      assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), SafetyError);
+      assert.equal(f.calls.length, before);
+      assert.equal(f.patches().length, 0);
+    }
+  });
+});
+
+describe('detail-only restrictions are enforced immediately before deletion', () => {
+  for (const [label, detail, expected] of [
+    ['pinned', row(A, { is_starred: true }), 'protected'],
+    ['Project association', row(A, { gizmo_id: 'g-p-current' }), 'protected'],
+    ['recent activity', row(A, { update_time: NOW - DAY }), 'protected'],
+    ['unknown metadata', { id: A, title: 'Incomplete current metadata' }, 'unverified']
+  ]) {
+    test(`${label} in current details blocks PATCH even when inventory metadata matches`, async () => {
+      const f = fixture({ normal: [row(A)] });
+      f.api.details.set(A, detail);
+      await f.scan();
+      assert.equal(f.record(A).classification, 'eligible');
+      assert.equal(f.calls.some(call => call.action === 'get'), false);
+      await f.remove([A]);
+      assert.equal(f.record(A).classification, expected);
+      assert.equal(f.record(A).result, 'skipped');
+      assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), [A]);
+      assert.equal(f.patches().length, 0);
+    });
+  }
+});
+
 describe('pinned and recent chats are excluded by the engine', () => {
-  test('the default policy stays at 30 days and the controller advertises version 1.4.0', async () => {
+  test('the default policy stays at 30 days and the controller advertises version 1.6.0', async () => {
     const f = fixture();
     const state = await f.scan();
-    assert.equal(state.version, '1.4.0');
+    assert.equal(state.version, '1.6.0');
     assert.equal(state.minAgeDays, 30);
     assert.equal(state.cutoffAt, new Date(NOW - 30 * DAY).toISOString());
   });
@@ -172,7 +528,7 @@ describe('pinned and recent chats are excluded by the engine', () => {
     await f.scan();
     for (const id of [A, B]) {
       assert.equal(f.record(id).classification, 'protected');
-      assert.throws(() => f.engine.startDelete({ ids: [id], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), SafetyError);
+      assert.throws(() => f.engine.startDelete({ ids: [id], scanId: f.engine.state.scanId }), SafetyError);
     }
     assert.equal(f.patches().length, 0);
   });
@@ -247,7 +603,7 @@ describe('pinned and recent chats are excluded by the engine', () => {
     const f = fixture();
     await f.scan();
     f.api.details.set(A, row(A, { create_time: NOW - 1000 * DAY, update_time: NOW - DAY }));
-    f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId, confirmation: 'DELETE 1', minAgeDays: 0, cutoffAt: new Date(NOW + 100 * DAY).toISOString() });
+    f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId, minAgeDays: 0, cutoffAt: new Date(NOW + 100 * DAY).toISOString() });
     await f.engine.job;
     assert.equal(f.record(A).classification, 'protected');
     assert.equal(f.record(A).result, 'skipped');
@@ -272,7 +628,7 @@ describe('pinned and recent chats are excluded by the engine', () => {
     assert.equal(f.record(A).classification, 'eligible');
     assert.equal(f.record(B).classification, 'protected');
     assert.equal(f.record(C).classification, 'protected');
-    for (const id of [B, C]) assert.throws(() => f.engine.startDelete({ ids: [id], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), error => error.code === 'SELECTION');
+    for (const id of [B, C]) assert.throws(() => f.engine.startDelete({ ids: [id], scanId: f.engine.state.scanId }), error => error.code === 'SELECTION');
     f.api.details.set(A, row(A, { update_time: NOW - DAY }));
     f.setTime(NOW + 10 * 60 * 1000);
     await f.remove([A]);
@@ -284,600 +640,17 @@ describe('pinned and recent chats are excluded by the engine', () => {
   });
 });
 
-describe('all plausible candidates remain reachable in explicitly continued batches', () => {
-  test('recent, pinned, and incomplete list metadata are classified without fetching details', async () => {
-    const unknownPins = row(E);
-    delete unknownPins.pinned_time;
-    const unknownMembership = row(idFor(6));
-    delete unknownMembership.gizmo_id;
-    delete unknownMembership.conversation_template_id;
-    const f = fixture({ normal: [
-      row(A),
-      row(B, { update_time: NOW - DAY }),
-      row(C, { is_starred: true }),
-      row(D, { update_time: null }),
-      unknownPins,
-      unknownMembership
-    ] });
-    // Even a detail response that could fill missing list metadata is not
-    // needed: those rows cannot satisfy both sides of the safety classifier.
-    for (const id of [D, E, idFor(6)]) f.api.details.set(id, row(id));
-    await f.scan();
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), [A]);
-    for (const id of [B, C]) assert.equal(f.record(id).classification, 'protected');
-    for (const id of [D, E, idFor(6)]) assert.equal(f.record(id).classification, 'unverified');
-    assert.equal(f.record(A).classification, 'eligible');
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('157 candidates remain reachable through explicit continuations, with no repeated detail checks', async () => {
-    const rows = Array.from({ length: 157 }, (_, index) => row(idFor(index + 1)));
-    const f = fixture({ normal: rows });
-    await f.scan();
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.equal(f.engine.state.completedScan, true);
-    assert.equal(f.engine.state.inventoryComplete, true);
-    assert.equal(f.engine.state.pendingCount, 147);
-    assert.equal(f.engine.state.reviewReason, 'batch-ready');
-    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 10);
-    assert.equal(f.engine.state.deletionBatchLimit, 10);
-    let continuations = 0;
-    while (f.engine.state.pendingCount) {
-      const previous = f.engine.state.records.filter(record => record.classification === 'eligible').length;
-      const oldScan = f.engine.state.scanId;
-      await f.continueReview();
-      assert.notEqual(f.engine.state.scanId, oldScan);
-      assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, Math.min(157, previous + 10));
-      assert.ok(++continuations <= 15);
-    }
-    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 157);
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.engine.state.reviewReason, 'complete');
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), rows.map(record => record.id));
-    assert.equal(f.calls.filter(call => call.action === 'list').length, 1);
-    assert.equal(f.calls.filter(call => call.action === 'projects').length, 1);
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('ten unverifiable details do not starve the later 147 candidates, and deletion still caps each batch at ten', async () => {
-    const rows = Array.from({ length: 157 }, (_, index) => row(idFor(index + 1)));
-    const f = fixture({ normal: rows });
-    f.api.onGet = async id => {
-      if (rows.slice(0, 5).some(record => record.id === id)) throw new ApiError('Unavailable', 'NOT_FOUND', 404);
-      if (rows.slice(5, 10).some(record => record.id === id)) return { id, title: 'Incomplete detail metadata' };
-      return f.api.details.get(id);
-    };
-    await f.scan();
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.equal(f.engine.state.completedScan, true);
-    assert.equal(f.engine.state.deletionBatchLimit, 10);
-    assert.equal(f.engine.state.pendingCount, 137);
-    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 10);
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), rows.slice(0, 20).map(record => record.id));
-    let continuations = 0;
-    while (f.engine.state.pendingCount) {
-      await f.continueReview();
-      assert.ok(++continuations <= 14);
-    }
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.engine.state.records.length, 157);
-    assert.equal(f.engine.raw.size, 157);
-    assert.equal(f.calls.filter(call => call.action === 'projects').length, 1);
-    assert.equal(f.calls.filter(call => call.action === 'list').length, 1);
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), rows.map(record => record.id));
-    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 147);
-    for (const record of rows.slice(0, 10)) assert.equal(f.record(record.id).classification, 'unverified');
-    for (const record of rows.slice(10)) assert.equal(f.record(record.id).classification, 'eligible');
-    const before = f.calls.length;
-    assert.throws(() => f.engine.startDelete({ ids: rows.slice(0, 11).map(record => record.id), scanId: f.engine.state.scanId, confirmation: 'DELETE 11' }), error => error.code === 'SELECTION' && /limited to 10/.test(error.message));
-    assert.equal(f.calls.length, before);
-    assert.equal(f.patches().length, 0);
-    const getsBefore = f.calls.filter(call => call.action === 'get').length;
-    await f.refreshReview();
-    assert.equal(f.calls.filter(call => call.action === 'get').length, getsBefore);
-    assert.equal(f.engine.state.pendingCount, 0);
-  });
-});
-
-describe('deletion capacity and identity-only review refresh', () => {
-  test('the next detail cannot spend the deletion reserve, but checked chats remain deletable', async () => {
-    const retryAt = NOW + 60 * 60 * 1000;
-    const f = fixture();
-    f.api.onCapacity = async () => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: retryAt, projectRequests: 1 });
-    await f.scan();
-    assert.equal(f.record(A).classification, 'eligible');
-    assert.equal(f.record(B).classification, 'pending');
-    assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
-    assert.equal(f.engine.state.scanRetryAt, retryAt);
-    assert.equal(f.engine.state.errorCode, null);
-    assert.equal(f.engine.state.retryAt, null);
-    assert.equal(f.engine.state.reviewExpiresAt, NOW + 30 * 60 * 1000);
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), [A]);
-    const scanId = f.engine.state.scanId;
-    const before = f.calls.length;
-    assert.throws(() => f.engine.startContinue({ scanId }), error => error.code === 'SCAN_RESERVE' && error.retryAt === retryAt);
-    assert.equal(f.engine.state.scanId, scanId);
-    assert.equal(f.engine.state.completedScan, true);
-    assert.equal(f.calls.length, before);
-    await f.remove([A]);
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-    assert.equal(f.record(B).classification, 'pending');
-  });
-
-  test('fresh Project request cost is included only when Project exclusion is enabled', async () => {
-    for (const keepProjects of [true, false]) {
-      const f = fixture({ normal: [row(A)], capacity: { allowed: true, reason: 'paced', remaining: 6, retryAt: NOW + 10000, nextWindowSlotAt: NOW + 60000, projectRequests: 2 } });
-      await f.scan(false, 30, { keepProjects });
-      assert.equal(f.record(A).classification, keepProjects ? 'pending' : 'eligible');
-      assert.equal(f.calls.filter(call => call.action === 'get').length, keepProjects ? 0 : 1);
-      assert.equal(f.engine.state.reviewReason, keepProjects ? 'deletion-reserve' : 'complete');
-    }
-  });
-
-  test('the reserve deadline waits for enough slots rather than the first slot to expire', async () => {
-    const firstSlot = NOW + 60000;
-    const enoughSlots = NOW + 180000;
-    const f = fixture();
-    f.api.onCapacity = async minimum => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: firstSlot, capacityRetryAt: minimum ? enoughSlots : 0, projectRequests: 1 });
-    await f.scan();
-    assert.equal(f.engine.state.scanRetryAt, enoughSlots);
-    assert.deepEqual(f.api.capacityArguments, [undefined, undefined, 11]);
-    f.setTime(firstSlot);
-    const before = f.calls.length;
-    assert.throws(() => f.engine.startContinue({ scanId: f.engine.state.scanId }), error => error.code === 'SCAN_RESERVE' && error.retryAt === enoughSlots);
-    assert.equal(f.calls.length, before);
-    f.setTime(enoughSlots);
-    f.api.onCapacity = null;
-    f.api.capacity.remaining = 11;
-    f.api.onIdentity = async () => { f.api.capacity.remaining--; };
-    f.api.onGet = async id => { f.api.capacity.remaining--; return f.api.details.get(id); };
-    await f.continueReview();
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.record(B).classification, 'eligible');
-    assert.equal(f.api.capacity.remaining, 8);
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('a stale forecast after deletion checkpoints before spending another identity request', async () => {
-    const firstForecast = NOW + 60000;
-    const refreshedForecast = NOW + 180000;
-    const f = fixture();
-    f.api.onCapacity = async minimum => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: firstForecast, capacityRetryAt: minimum ? firstForecast : 0, projectRequests: 1 });
-    await f.scan();
-    await f.remove([A]);
-    f.setTime(firstForecast);
-    f.api.onCapacity = async minimum => ({ allowed: true, reason: null, remaining: 1, retryAt: 0, nextWindowSlotAt: firstForecast + 10000, capacityRetryAt: minimum ? refreshedForecast : 0, projectRequests: 1 });
-    const before = f.calls.length;
-    await f.continueReview();
-    assert.deepEqual(f.calls.slice(before), []);
-    assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
-    assert.equal(f.engine.state.scanRetryAt, refreshedForecast);
-    assert.equal(f.api.capacityArguments.at(-1), 8);
-    assert.equal(f.record(A).result, 'deleted');
-    assert.equal(f.record(B).classification, 'pending');
-    f.setTime(refreshedForecast);
-    f.api.onCapacity = null;
-    f.api.capacity.remaining = 8;
-    f.api.onIdentity = async () => { f.api.capacity.remaining--; };
-    f.api.onGet = async id => { f.api.capacity.remaining--; return f.api.details.get(id); };
-    await f.continueReview();
-    assert.equal(f.record(B).classification, 'eligible');
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.api.capacity.remaining, 5);
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-  });
-
-  test('ready or elapsed forecasts checkpoint once without a past deadline or busy retry', async () => {
-    for (const capacityRetryAt of [0, NOW - 1]) {
-      const f = fixture({ normal: [row(A)] });
-      f.api.onCapacity = async () => ({ allowed: true, reason: null, remaining: 6, retryAt: 0, nextWindowSlotAt: 0, capacityRetryAt, projectRequests: 1 });
-      await f.scan();
-      assert.equal(f.engine.state.phase, 'ready');
-      assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
-      assert.equal(f.engine.state.scanRetryAt, null);
-      assert.deepEqual(f.api.capacityArguments, [undefined, 8]);
-      assert.equal(f.calls.some(call => call.action === 'get'), false);
-    }
-  });
-
-  test('a global limit appearing in the forecast still reaches the normal request guard', async () => {
-    for (const reason of ['budget', 'cooldown']) {
-      const entered = deferred();
-      const f = fixture({ normal: [row(A)] });
-      const error = reason === 'budget' ? budgetError() : Object.assign(new ApiError('Saved server cooldown', 'RATE_LIMIT', 429), { requestSent: false, retryAt: NOW + 60000 });
-      f.api.onCapacity = async minimum => ({ allowed: !minimum, reason: minimum ? reason : null, remaining: 6, retryAt: minimum ? error.retryAt : 0, nextWindowSlotAt: error.retryAt, capacityRetryAt: minimum ? error.retryAt : 0, projectRequests: 1 });
-      f.api.onGet = async (_id, { signal }) => {
-        const pause = f.api.onScanPause(error, signal);
-        entered.resolve();
-        await pause;
-      };
-      f.engine.startScan();
-      if (reason === 'budget') {
-        await f.engine.job;
-        assert.equal(f.engine.state.phase, 'ready');
-        assert.equal(f.engine.state.reviewReason, 'request-budget');
-        assert.equal(f.engine.state.errorCode, 'REQUEST_BUDGET');
-      } else {
-        await entered.promise;
-        assert.equal(f.engine.state.phase, 'paused');
-        assert.equal(f.engine.state.pause.code, 'RATE_LIMIT');
-        assert.notEqual(f.engine.state.reviewReason, 'deletion-reserve');
-        f.engine.cancel();
-        await f.engine.job;
-      }
-      assert.equal(f.patches().length, 0);
-    }
-  });
-
-  test('missing or malformed shared capacity cannot silently bypass the reserve', async () => {
-    for (const tamper of [
-      f => { f.api.requestCapacity = undefined; },
-      f => { f.api.capacity.remaining = -1; },
-      f => { f.api.capacity.projectRequests = null; }
-    ]) {
-      const f = fixture();
-      tamper(f);
-      await f.scan();
-      assert.equal(f.engine.state.phase, 'error');
-      assert.equal(f.engine.state.errorCode, 'TRAFFIC_GUARD');
-      assert.equal(f.engine.state.completedScan, false);
-      assert.equal(f.calls.some(call => call.action === 'get'), false);
-      assert.equal(f.patches().length, 0);
-    }
-  });
-
-  test('a server cooldown takes precedence over the reserve and cannot publish an unrestricted batch', async () => {
-    const entered = deferred();
-    const f = fixture({ capacity: { allowed: false, reason: 'cooldown', remaining: 0, retryAt: NOW + 60000, nextWindowSlotAt: NOW + 60000, projectRequests: 1 } });
-    const error = Object.assign(new ApiError('Saved server cooldown', 'RATE_LIMIT', 429), { retryAt: NOW + 60000, requestSent: false });
-    f.api.onGet = async (_id, { signal }) => {
-      const pause = f.api.onScanPause(error, signal);
-      entered.resolve();
-      await pause;
-      throw new Error('Canceled scan must never reach this point');
-    };
-    f.engine.startScan();
-    await entered.promise;
-    assert.equal(f.engine.state.phase, 'paused');
-    assert.equal(f.engine.state.pause.code, 'RATE_LIMIT');
-    assert.equal(f.engine.state.reviewReason, null);
-    assert.equal(f.engine.state.completedScan, false);
-    f.engine.cancel();
-    await f.engine.job;
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('refresh renews expired checked rows without requesting a pending detail or inventory', async () => {
-    const rows = Array.from({ length: 12 }, (_, index) => row(idFor(index + 1)));
-    const f = fixture({ normal: rows });
-    await f.scan();
-    const scanId = f.engine.state.scanId;
-    const policy = f.engine.policy;
-    const pendingIds = f.engine.state.records.filter(record => record.classification === 'pending').map(record => record.id);
-    const cursor = f.engine.reviewCursor;
-    f.setTime(NOW + 31 * 60 * 1000);
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId, confirmation: 'DELETE 1' }), error => error.code === 'STALE');
-    const before = f.calls.length;
-    const capacityBefore = f.api.capacityCalls;
-    await f.refreshReview();
-    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
-    assert.equal(f.api.capacityCalls, capacityBefore);
-    assert.deepEqual(f.engine.state.records.filter(record => record.classification === 'pending').map(record => record.id), pendingIds);
-    assert.equal(f.engine.reviewCursor, cursor);
-    assert.equal(f.engine.policy, policy);
-    assert.notEqual(f.engine.state.scanId, scanId);
-    assert.equal(f.engine.state.reviewReason, 'refreshed');
-    assert.equal(f.engine.state.reviewExpiresAt, NOW + 61 * 60 * 1000);
-    assert.equal(f.patches().length, 0);
-    await f.remove([A]);
-    const afterDeletion = f.calls.length;
-    await f.refreshReview();
-    assert.deepEqual(f.calls.slice(afterDeletion).map(call => call.action), ['identity']);
-    assert.equal(f.record(A).result, 'deleted');
-    assert.equal(f.engine.state.pendingCount, 2);
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-  });
-
-  test('refresh can use deletion-reserved capacity without clearing the check-more deadline', async () => {
-    const retryAt = NOW + 60 * 60 * 1000;
-    const f = fixture();
-    f.api.onCapacity = async () => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: retryAt, projectRequests: 1 });
-    await f.scan();
-    const before = f.calls.length;
-    await f.refreshReview();
-    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
-    assert.equal(f.engine.state.pendingCount, 1);
-    assert.equal(f.engine.state.scanRetryAt, retryAt);
-    assert.throws(() => f.engine.startContinue({ scanId: f.engine.state.scanId }), error => error.code === 'SCAN_RESERVE');
-    assert.equal(f.patches().length, 0);
-  });
-});
-
-describe('local budget denial preserves a review without resuming deletion', () => {
-  test('a real local-budget denial during scanning publishes checked rows and keeps the deadline', async () => {
-    const f = fixture();
-    const error = budgetError();
-    f.api.onCapacity = async () => ({ allowed: false, reason: 'budget', remaining: 0, retryAt: error.retryAt, nextWindowSlotAt: error.retryAt, projectRequests: 1 });
-    f.api.onGet = async (id, { signal }) => {
-      if (id === B) return f.api.onScanPause(error, signal);
-      return f.api.details.get(id);
-    };
-    await f.scan();
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.equal(f.engine.state.reviewReason, 'request-budget');
-    assert.equal(f.engine.state.error, null);
-    assert.equal(f.engine.state.errorCode, 'REQUEST_BUDGET');
-    assert.equal(f.engine.state.retryAt, error.retryAt);
-    assert.equal(f.record(A).classification, 'eligible');
-    assert.equal(f.record(B).classification, 'pending');
-    assert.equal(f.engine.state.pendingCount, 1);
-    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), failure => failure.code === 'REQUEST_BUDGET');
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('an unsent deletion-budget denial preserves prior results and requires fresh approval after waiting', async () => {
-    const f = fixture();
-    await f.scan();
-    const originalScan = f.engine.state.scanId;
-    const error = budgetError();
-    f.api.onSubmitGate = async id => { if (id === B) throw error; };
-    await f.remove([A, B]);
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.equal(f.engine.state.reviewReason, 'request-budget');
-    assert.notEqual(f.engine.state.scanId, originalScan);
-    assert.equal(f.engine.state.completedScan, true);
-    assert.equal(f.record(A).result, 'deleted');
-    assert.equal(f.record(B).result, null);
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-    const before = f.calls.length;
-    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), failure => failure.code === 'REQUEST_BUDGET');
-    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), failure => failure.code === 'REQUEST_BUDGET');
-    assert.equal(f.calls.length, before);
-    f.setTime(error.retryAt);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), failure => failure.code === 'STALE');
-    f.api.onSubmitGate = null;
-    const beforeRefresh = f.calls.length;
-    await f.refreshReview();
-    assert.deepEqual(f.calls.slice(beforeRefresh).map(call => call.action), ['identity']);
-    assert.equal(f.record(A).result, 'deleted');
-    assert.equal(f.record(B).result, null);
-    assert.equal(f.engine.state.errorCode, null);
-    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: '' }), failure => failure.code === 'CONFIRMATION');
-    await f.remove([B]);
-    assert.deepEqual(f.patches().map(call => call.id), [A, B]);
-  });
-
-  test('a submitted mutation stays uncertain even if its error resembles an unsent budget denial', async () => {
-    const f = fixture();
-    await f.scan();
-    f.api.onDelete = async () => { throw budgetError(); };
-    await f.remove([A, B]);
-    assert.equal(f.record(A).result, 'unknown');
-    assert.equal(f.record(B).result, null);
-    assert.equal(f.engine.state.phase, 'error');
-    assert.equal(f.engine.state.completedScan, false);
-    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-  });
-
+describe('server cooldowns remain hard stops during deletion', () => {
   test('an actual server cooldown before submission remains a hard stop', async () => {
     const f = fixture();
     await f.scan();
-    f.api.onSubmitGate = async () => { throw Object.assign(new ApiError('ChatGPT cooldown', 'RATE_LIMIT', 429), { retryAt: NOW + 60000, requestSent: false }); };
+    f.api.onSubmitGate = async () => { throw rateError(); };
     await f.remove([A]);
     assert.equal(f.engine.state.phase, 'error');
     assert.equal(f.record(A).result, 'failed');
     assert.equal(f.engine.state.errorCode, 'RATE_LIMIT');
     assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
     assert.equal(f.patches().length, 0);
-  });
-});
-
-describe('checked-review checkpoints and cached continuation', () => {
-  test('local classification finishes before detail requests, and an interrupted row stays pending', async () => {
-    const entered = deferred();
-    const outcome = deferred();
-    const f = fixture({ normal: [row(A), row(B), row(C, { is_starred: true }), { id: D, title: 'Unknown' }] });
-    f.api.onGet = async id => {
-      if (id === B) { entered.resolve(); await outcome.promise; }
-      return f.api.details.get(id);
-    };
-    f.engine.startScan();
-    await entered.promise;
-    assert.equal(f.engine.state.inventoryComplete, true);
-    assert.equal(f.record(A).classification, 'eligible');
-    assert.equal(f.record(B).classification, 'pending');
-    assert.equal(f.record(C).classification, 'protected');
-    assert.equal(f.record(D).classification, 'unverified');
-    assert.equal(f.engine.state.pendingCount, 1);
-    assert.equal(f.engine.finishReview().phase, 'stopping');
-    outcome.resolve();
-    await f.engine.job;
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.equal(f.engine.state.completedScan, true);
-    assert.equal(f.record(B).classification, 'pending');
-    assert.equal(f.engine.state.pendingCount, 1);
-    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), error => error.code === 'SELECTION');
-    const originalScan = f.engine.state.scanId;
-    const cutoff = f.engine.policy.cutoffAt;
-    await f.continueReview();
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.notEqual(f.engine.state.scanId, originalScan);
-    assert.equal(f.engine.policy.cutoffAt, cutoff);
-    assert.equal(f.record(B).classification, 'eligible');
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.calls.filter(call => call.action === 'connect').length, 1);
-    assert.equal(f.calls.filter(call => call.action === 'projects').length, 1);
-    assert.equal(f.calls.filter(call => call.action === 'list').length, 1);
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), [A, B, B]);
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('a paused checkpoint preserves its cooldown and cannot send requests early', async () => {
-    const entered = deferred();
-    let resumed = false;
-    const f = fixture();
-    const limited = Object.assign(new ApiError('Request budget reached', 'REQUEST_BUDGET'), { retryAt: NOW + 60000 });
-    f.api.onGet = async (id, { signal }) => {
-      if (id === B) {
-        const pending = f.api.onScanPause(limited, signal);
-        entered.resolve();
-        await pending;
-        resumed = true;
-      }
-      return f.api.details.get(id);
-    };
-    f.engine.startScan();
-    await entered.promise;
-    const before = f.calls.length;
-    f.engine.finishReview();
-    await f.engine.job;
-    assert.equal(resumed, false);
-    assert.equal(f.calls.length, before);
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.equal(f.engine.state.pause, null);
-    assert.equal(f.engine.state.errorCode, 'REQUEST_BUDGET');
-    assert.equal(f.engine.state.retryAt, limited.retryAt);
-    assert.equal(f.engine.state.pendingCount, 1);
-    const scanId = f.engine.state.scanId;
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId, confirmation: 'DELETE 1' }), error => error.code === 'REQUEST_BUDGET' && error.retryAt === limited.retryAt);
-    assert.throws(() => f.engine.startContinue({ scanId }), error => error.code === 'REQUEST_BUDGET');
-    assert.equal(f.engine.state.completedScan, true);
-    assert.equal(f.engine.state.scanId, scanId);
-    assert.equal(f.calls.length, before);
-    f.setTime(limited.retryAt);
-    f.api.onGet = async id => f.api.details.get(id);
-    await f.continueReview();
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.engine.state.errorCode, null);
-    assert.equal(f.engine.state.retryAt, null);
-    assert.notEqual(f.engine.state.scanId, scanId);
-    assert.equal(f.calls.filter(call => call.action === 'list').length, 1);
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('checkpointing an incomplete inventory is rejected without authorizing anything', async () => {
-    const entered = deferred();
-    const outcome = deferred();
-    const f = fixture();
-    f.api.onProjects = async () => { entered.resolve(); await outcome.promise; return f.api.projects; };
-    assert.throws(() => f.engine.finishReview(), error => error.code === 'CHECKPOINT');
-    f.engine.startScan();
-    await entered.promise;
-    assert.equal(f.engine.state.inventoryComplete, false);
-    assert.throws(() => f.engine.finishReview(), error => error.code === 'CHECKPOINT');
-    f.engine.cancel();
-    outcome.resolve();
-    await f.engine.job;
-    assert.equal(f.engine.state.completedScan, false);
-    assert.equal(f.engine.state.scanId, null);
-    assert.throws(() => f.engine.startContinue({ scanId: 'missing' }), error => error.code === 'STALE');
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('a healthy deletion can renew a finished review with one identity read and fresh approval', async () => {
-    const f = fixture();
-    await f.scan();
-    const firstScan = f.engine.state.scanId;
-    await f.remove([A]);
-    assert.equal(f.engine.state.operationCompleted, true);
-    assert.equal(f.engine.state.completedScan, false);
-    const before = f.calls.length;
-    await f.continueReview();
-    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
-    assert.notEqual(f.engine.state.scanId, firstScan);
-    assert.equal(f.record(A).result, 'deleted');
-    assert.equal(f.record(B).classification, 'eligible');
-    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: firstScan, confirmation: 'DELETE 1' }), error => error.code === 'STALE');
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), error => error.code === 'SELECTION');
-    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: '' }), error => error.code === 'CONFIRMATION');
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-    await f.remove([B]);
-    assert.deepEqual(f.patches().map(call => call.id), [A, B]);
-  });
-
-  test('an expired ready review can renew its approval without changing rules or reloading inventories', async () => {
-    const f = fixture();
-    await f.scan();
-    const originalScan = f.engine.state.scanId;
-    const originalPolicy = f.engine.policy;
-    f.setTime(NOW + 31 * 60 * 1000);
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: originalScan, confirmation: 'DELETE 1' }), error => error.code === 'STALE');
-    const before = f.calls.length;
-    f.engine.startContinue({ scanId: originalScan, keepPinned: false, keepProjects: false, minAgeDays: 0 });
-    assert.equal(f.engine.state.completedScan, false);
-    await f.engine.job;
-    assert.equal(f.engine.state.completedScan, true);
-    assert.notEqual(f.engine.state.scanId, originalScan);
-    assert.equal(f.engine.policy, originalPolicy);
-    assert.equal(f.engine.policy.keepPinned, true);
-    assert.equal(f.engine.policy.keepProjects, true);
-    assert.equal(f.engine.policy.minAgeDays, 30);
-    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
-    assert.equal(f.patches().length, 0);
-    await f.remove([A]);
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-  });
-
-  test('continuing after a healthy partial-review deletion checks only remaining pending rows', async () => {
-    const entered = deferred();
-    const outcome = deferred();
-    const f = fixture();
-    f.api.onGet = async id => {
-      if (id === B) { entered.resolve(); await outcome.promise; }
-      return f.api.details.get(id);
-    };
-    f.engine.startScan();
-    await entered.promise;
-    f.engine.finishReview();
-    outcome.resolve();
-    await f.engine.job;
-    await f.remove([A]);
-    assert.equal(f.engine.state.operationCompleted, true);
-    const before = f.calls.length;
-    await f.continueReview();
-    assert.deepEqual(f.calls.slice(before).filter(call => call.action === 'get').map(call => call.id), [B]);
-    assert.equal(f.calls.slice(before).some(call => ['connect', 'list', 'projects'].includes(call.action)), false);
-    assert.equal(f.engine.state.pendingCount, 0);
-    assert.equal(f.record(A).result, 'deleted');
-    assert.equal(f.record(B).classification, 'eligible');
-  });
-
-  test('cached continuation requires the matching review, account, token, and complete inventory', async () => {
-    for (const tamper of [
-      f => { f.api.token = null; },
-      f => { f.engine.state.inventoryComplete = false; },
-      f => { f.api.publicAccount = () => ({ id: 'different-account' }); },
-      f => { f.engine.policy = { ...f.engine.policy }; }
-    ]) {
-      const f = fixture();
-      await f.scan();
-      const before = f.calls.length;
-      assert.throws(() => f.engine.startContinue({ scanId: 'wrong' }), error => error.code === 'STALE');
-      tamper(f);
-      assert.throws(() => f.engine.startContinue({ scanId: f.engine.state.scanId }), SafetyError);
-      assert.equal(f.calls.length, before);
-      assert.equal(f.patches().length, 0);
-    }
-  });
-
-  test('failed and canceled deletion jobs cannot renew or continue the saved review', async () => {
-    for (const mode of ['unknown', 'cancel']) {
-      const f = fixture();
-      await f.scan();
-      if (mode === 'unknown') f.api.onDelete = async () => { throw new ApiError('Response lost', 'MUTATION_UNKNOWN'); };
-      else f.api.onGet = async id => { f.engine.cancel(); return f.api.details.get(id); };
-      await f.remove([A]);
-      assert.equal(f.engine.state.operationCompleted, false);
-      const before = f.calls.length;
-      assert.throws(() => f.engine.startContinue({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
-      assert.throws(() => f.engine.finishReview(), error => error.code === 'CHECKPOINT');
-      assert.equal(f.calls.length, before);
-      if (mode === 'unknown') assert.equal(f.record(A).result, 'unknown');
-    }
   });
 });
 
@@ -934,7 +707,7 @@ describe('checkbox rules are frozen for the reviewed inventory', () => {
     await f.scan();
     f.api.details.set(A, row(A, { is_starred: true }));
     f.api.projects = { ids: new Set([B]), records: [row(B, { gizmo_id: 'g-p-new' })] };
-    f.engine.startDelete({ ids: [A, B], scanId: f.engine.state.scanId, confirmation: 'DELETE 2', keepPinned: false, keepProjects: false });
+    f.engine.startDelete({ ids: [A, B], scanId: f.engine.state.scanId, keepPinned: false, keepProjects: false });
     await f.engine.job;
     assert.equal(f.engine.policy.keepPinned, true);
     assert.equal(f.engine.policy.keepProjects, true);
@@ -944,141 +717,17 @@ describe('checkbox rules are frozen for the reviewed inventory', () => {
   });
 });
 
-describe('read-only scan pauses require an explicit resume', () => {
-  test('an elapsed cooldown does not retry automatically, and resume continues the same job and lock', async () => {
-    const entered = deferred();
-    let lockEntries = 0;
-    let lockExits = 0;
-    let lockHeld = false;
-    let continued = 0;
-    const f = fixture({ withLock: async callback => {
-      lockEntries++;
-      lockHeld = true;
-      try { await callback(); }
-      finally { lockHeld = false; lockExits++; }
-    } });
-    const error = Object.assign(new ApiError('Too many requests', 'RATE_LIMIT', 429), { retryAt: NOW + 60000 });
-    f.api.onGet = async (id, { signal }) => {
-      if (id === B) {
-        const pending = f.api.onScanPause(error, signal);
-        entered.resolve();
-        await pending;
-        continued++;
-      }
-      return f.api.details.get(id);
-    };
-    f.engine.startScan();
-    const job = f.engine.job;
-    await entered.promise;
-    assert.equal(f.engine.state.phase, 'paused');
-    assert.deepEqual(f.engine.state.pause, { code: 'RATE_LIMIT', until: error.retryAt, message: error.message });
-    assert.equal(f.engine.state.completedScan, false);
-    assert.equal(f.engine.state.scanId, null);
-    assert.equal(f.record(A).classification, 'eligible');
-    assert.equal(lockHeld, true);
-    assert.match(f.engine.state.progress.message, /no automatic retry/i);
-    assert.throws(() => f.engine.startScan(), error => error.code === 'BUSY');
-    assert.throws(() => f.engine.startDelete({ ids: [A] }), error => error.code === 'BUSY');
-    assert.throws(() => f.engine.resumeScan(), error => error.code === 'COOLDOWN');
-    assert.equal(continued, 0);
-    f.setTime(error.retryAt + 1);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(f.engine.state.phase, 'paused');
-    assert.equal(continued, 0);
-    assert.equal(lockExits, 0);
-    assert.equal(f.engine.resumeScan().phase, 'scanning');
-    assert.equal(f.engine.job, job);
-    assert.equal(f.engine.state.pause, null);
-    await job;
-    assert.equal(continued, 1);
-    assert.equal(lockEntries, 1);
-    assert.equal(lockExits, 1);
-    assert.equal(f.engine.state.phase, 'ready');
-    assert.equal(f.engine.state.completedScan, true);
-    assert.deepEqual(f.calls.map(call => call.action), ['connect', 'projects', 'list', 'get', 'get', 'identity']);
-    assert.equal(f.patches().length, 0);
-  });
-
-  test('canceling a paused scan settles its pending read and discards deletion approval', async () => {
-    const entered = deferred();
-    let continued = false;
-    const f = fixture();
-    const error = Object.assign(new ApiError('Request budget reached', 'REQUEST_BUDGET'), { retryAt: NOW + 60000 });
-    f.api.onGet = async (id, { signal }) => {
-      const pending = f.api.onScanPause(error, signal);
-      entered.resolve();
-      await pending;
-      continued = true;
-      return f.api.details.get(id);
-    };
-    f.engine.startScan();
-    await entered.promise;
-    f.engine.cancel();
-    await f.engine.job;
-    assert.equal(continued, false);
-    assert.equal(f.engine.state.phase, 'idle');
-    assert.equal(f.engine.state.pause, null);
-    assert.equal(f.engine.pendingScanPause, null);
-    assert.equal(f.engine.state.completedScan, false);
-    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), [A]);
-    assert.throws(() => f.engine.resumeScan(), error => error.code === 'PAUSE_STATE');
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: 'scan-1', confirmation: 'DELETE 1' }), error => error.code === 'STALE');
-    assert.equal(f.patches().length, 0);
-  });
-
-  for (const code of ['RATE_LIMIT', 'REQUEST_BUDGET']) {
-    test(`${code} without proof of an unsent budget denial stops the deletion batch`, async () => {
-      const f = fixture();
-      await f.scan();
-      const error = Object.assign(new ApiError('Wait before sending more requests', code, code === 'RATE_LIMIT' ? 429 : 0), { retryAt: NOW + 60000 });
-      let continued = false;
-      f.api.onGet = async (id, { signal }) => {
-        await f.api.onScanPause(error, signal);
-        continued = true;
-        return f.api.details.get(id);
-      };
-      await f.remove([A, B]);
-      assert.equal(continued, false);
-      assert.equal(f.engine.state.phase, 'error');
-      assert.equal(f.engine.state.pause, null);
-      assert.equal(f.engine.state.errorCode, code);
-      assert.equal(f.engine.state.retryAt, error.retryAt);
-      assert.equal(f.engine.state.completedScan, false);
-      assert.match(f.engine.state.progress.message, /cannot be resumed.*no automatic retry.*wait/i);
-      assert.equal(f.record(A).result, 'failed');
-      assert.equal(f.record(B).result, null);
-      assert.throws(() => f.engine.resumeScan(), error => error.code === 'PAUSE_STATE');
-      assert.equal(f.patches().length, 0);
-    });
-  }
-
-  test('a limit returned after a submitted mutation is uncertain and never resumable', async () => {
-    const f = fixture();
-    await f.scan();
-    const error = Object.assign(new ApiError('Too many requests', 'RATE_LIMIT', 429), { retryAt: NOW + 60000 });
-    f.api.onDelete = async (_id, { signal }) => f.api.onScanPause(error, signal);
-    await f.remove([A, B]);
-    assert.equal(f.engine.state.phase, 'error');
-    assert.equal(f.record(A).result, 'unknown');
-    assert.equal(f.record(B).result, null);
-    assert.throws(() => f.engine.resumeScan(), error => error.code === 'PAUSE_STATE');
-    assert.deepEqual(f.patches().map(call => call.id), [A]);
-  });
-});
-
 describe('review and approval are bound to exact selected IDs', () => {
-  test('rejects stale scans, empty/duplicate/unknown/protected selections and mistyped confirmation', async () => {
+  test('rejects stale scans and empty, duplicate, unknown, or protected selections', async () => {
     const f = fixture({ normal: [row(A), row(B, { gizmo_id: 'g-p-project' })] });
     await f.scan();
     const scanId = f.engine.state.scanId;
     for (const command of [
-      { ids: [A], scanId: 'wrong', confirmation: 'DELETE 1' },
-      { ids: [], scanId, confirmation: 'DELETE 0' },
-      { ids: [A, A], scanId, confirmation: 'DELETE 2' },
-      { ids: [C], scanId, confirmation: 'DELETE 1' },
-      { ids: [B], scanId, confirmation: 'DELETE 1' },
-      { ids: [A], scanId, confirmation: 'DELETE' },
-      { ids: [A], scanId, confirmation: 'DELETE 2' }
+      { ids: [A], scanId: 'wrong' },
+      { ids: [], scanId },
+      { ids: [A, A], scanId },
+      { ids: [C], scanId },
+      { ids: [B], scanId }
     ]) assert.throws(() => f.engine.startDelete(command), SafetyError);
     assert.equal(f.engine.state.phase, 'ready');
     assert.equal(f.patches().length, 0);
@@ -1087,7 +736,7 @@ describe('review and approval are bound to exact selected IDs', () => {
   test('expired or backward-clock approvals require another scan', async () => {
     const f = fixture();
     await f.scan();
-    const command = { ids: [A], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' };
+    const command = { ids: [A], scanId: f.engine.state.scanId };
     f.setTime(1800000000000 + 30 * 60 * 1000 + 1);
     assert.throws(() => f.engine.startDelete(command), error => error.code === 'STALE');
     f.setTime(1799999999999);
@@ -1107,14 +756,14 @@ describe('review and approval are bound to exact selected IDs', () => {
     assert.equal(f.engine.state.phase, 'done');
     assert.equal(f.engine.state.completedScan, false);
     assert.deepEqual(f.calls.slice(position).map(call => call.action), ['identity', 'projects', 'identity', 'get', 'patch']);
-    assert.throws(() => f.engine.startDelete({ ids: [B], scanId, confirmation: 'DELETE 1' }), error => error.code === 'STALE');
+    assert.throws(() => f.engine.startDelete({ ids: [B], scanId }), error => error.code === 'STALE');
   });
 
   test('a workspace switch after scanning blocks the batch synchronously', async () => {
     const f = fixture();
     await f.scan();
     f.api.contextError = new ApiError('Workspace changed', 'ACCOUNT');
-    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), error => error.code === 'ACCOUNT');
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId: f.engine.state.scanId }), error => error.code === 'ACCOUNT');
     assert.equal(f.patches().length, 0);
   });
 });
@@ -1219,7 +868,7 @@ describe('cancellation, locks and uncertain mutations', () => {
       entered.resolve();
       await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('Canceled'), { name: 'AbortError' })), { once: true }));
     };
-    f.engine.startDelete({ ids: [A, B], scanId: f.engine.state.scanId, confirmation: 'DELETE 2' });
+    f.engine.startDelete({ ids: [A, B], scanId: f.engine.state.scanId });
     await entered.promise;
     assert.equal(f.engine.mutating, false);
     assert.equal(f.patches().length, 0);
@@ -1231,7 +880,7 @@ describe('cancellation, locks and uncertain mutations', () => {
     assert.equal(f.record(A).result, null);
     assert.equal(f.record(B).result, null);
     assert.equal(f.patches().length, 0);
-    assert.throws(() => f.engine.startContinue({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
+    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
   });
 
   test('the submission callback rechecks workspace after a pacing wait', async () => {
@@ -1253,7 +902,7 @@ describe('cancellation, locks and uncertain mutations', () => {
     const outcome = deferred();
     let activeSignal;
     f.api.onDelete = async (_id, { signal }) => { activeSignal = signal; submitted.resolve(); return outcome.promise; };
-    f.engine.startDelete({ ids: [A, B], scanId: f.engine.state.scanId, confirmation: 'DELETE 2' });
+    f.engine.startDelete({ ids: [A, B], scanId: f.engine.state.scanId });
     await submitted.promise;
     f.engine.cancel();
     assert.equal(f.engine.state.phase, 'stopping');
