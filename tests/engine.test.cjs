@@ -19,6 +19,7 @@ const deferred = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
+const budgetError = (retryAt = NOW + 60 * 60 * 1000) => Object.assign(new ApiError('Local request allowance is exhausted', 'REQUEST_BUDGET'), { requestSent: false, retryAt });
 
 function fixture(options = {}) {
   const calls = [];
@@ -26,6 +27,9 @@ function fixture(options = {}) {
   let sequence = 0;
   const api = {
     token: 'mock-session-token',
+    capacityCalls: 0,
+    capacityArguments: [],
+    capacity: options.capacity || { allowed: true, reason: null, remaining: 120, retryAt: 0, nextWindowSlotAt: 0, projectRequests: 1 },
     normal: options.normal || [row(A), row(B)],
     archived: options.archived || [],
     projects: options.projects || { ids: new Set(), records: [] },
@@ -37,6 +41,14 @@ function fixture(options = {}) {
     async listProjectConversations() { calls.push({ action: 'projects' }); return api.onProjects ? api.onProjects() : api.projects; },
     async listConversations({ archived }) { calls.push({ action: 'list', archived }); return archived ? api.archived : api.normal; },
     async getConversation(id, options) { calls.push({ action: 'get', id }); return api.onGet ? api.onGet(id, options) : api.details.get(id); },
+    async requestCapacity(minimumRemaining) {
+      api.capacityCalls++;
+      api.capacityArguments.push(minimumRemaining);
+      const capacity = api.onCapacity ? await api.onCapacity(minimumRemaining) : { ...api.capacity };
+      const slotsAt = capacity.remaining >= (minimumRemaining ?? 0) ? 0 : capacity.nextWindowSlotAt;
+      const blockedAt = ['paced', 'cooldown', 'budget'].includes(capacity.reason) ? capacity.retryAt : 0;
+      return { capacityRetryAt: Math.max(slotsAt, blockedAt), ...capacity };
+    },
     async deleteConversation(id, options) {
       if (api.onSubmitGate) await api.onSubmitGate(id, options);
       if (options?.signal?.aborted) throw Object.assign(new Error('Canceled'), { name: 'AbortError' });
@@ -63,6 +75,7 @@ function fixture(options = {}) {
     record: id => engine.state.records.find(record => record.id === id),
     async scan(includeArchived = false, minAgeDays = 30, rules = {}) { engine.startScan({ includeArchived, minAgeDays, ...rules }); await engine.job; return engine.state; },
     async continueReview() { engine.startContinue({ scanId: engine.state.scanId }); await engine.job; return engine.state; },
+    async refreshReview() { engine.startRefreshReview({ scanId: engine.state.scanId }); await engine.job; return engine.state; },
     async remove(ids = [A]) { engine.startDelete({ ids, scanId: engine.state.scanId, confirmation: `DELETE ${ids.length}` }); await engine.job; return engine.state; }
   };
 }
@@ -146,10 +159,10 @@ describe('read-only scan and deletion eligibility', () => {
 });
 
 describe('pinned and recent chats are excluded by the engine', () => {
-  test('the default policy stays at 30 days and the controller advertises version 1.3.0', async () => {
+  test('the default policy stays at 30 days and the controller advertises version 1.4.0', async () => {
     const f = fixture();
     const state = await f.scan();
-    assert.equal(state.version, '1.3.0');
+    assert.equal(state.version, '1.4.0');
     assert.equal(state.minAgeDays, 30);
     assert.equal(state.cutoffAt, new Date(NOW - 30 * DAY).toISOString());
   });
@@ -271,7 +284,7 @@ describe('pinned and recent chats are excluded by the engine', () => {
   });
 });
 
-describe('all plausible candidates are checked without a review cap', () => {
+describe('all plausible candidates remain reachable in explicitly continued batches', () => {
   test('recent, pinned, and incomplete list metadata are classified without fetching details', async () => {
     const unknownPins = row(E);
     delete unknownPins.pinned_time;
@@ -298,17 +311,32 @@ describe('all plausible candidates are checked without a review cap', () => {
     assert.equal(f.patches().length, 0);
   });
 
-  test('157 plausible candidates are all checked once rather than deferred after ten', async () => {
+  test('157 candidates remain reachable through explicit continuations, with no repeated detail checks', async () => {
     const rows = Array.from({ length: 157 }, (_, index) => row(idFor(index + 1)));
     const f = fixture({ normal: rows });
     await f.scan();
     assert.equal(f.engine.state.phase, 'ready');
     assert.equal(f.engine.state.completedScan, true);
     assert.equal(f.engine.state.inventoryComplete, true);
-    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.engine.state.pendingCount, 147);
+    assert.equal(f.engine.state.reviewReason, 'batch-ready');
+    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 10);
     assert.equal(f.engine.state.deletionBatchLimit, 10);
+    let continuations = 0;
+    while (f.engine.state.pendingCount) {
+      const previous = f.engine.state.records.filter(record => record.classification === 'eligible').length;
+      const oldScan = f.engine.state.scanId;
+      await f.continueReview();
+      assert.notEqual(f.engine.state.scanId, oldScan);
+      assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, Math.min(157, previous + 10));
+      assert.ok(++continuations <= 15);
+    }
     assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 157);
+    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.engine.state.reviewReason, 'complete');
     assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), rows.map(record => record.id));
+    assert.equal(f.calls.filter(call => call.action === 'list').length, 1);
+    assert.equal(f.calls.filter(call => call.action === 'projects').length, 1);
     assert.equal(f.patches().length, 0);
   });
 
@@ -324,6 +352,14 @@ describe('all plausible candidates are checked without a review cap', () => {
     assert.equal(f.engine.state.phase, 'ready');
     assert.equal(f.engine.state.completedScan, true);
     assert.equal(f.engine.state.deletionBatchLimit, 10);
+    assert.equal(f.engine.state.pendingCount, 137);
+    assert.equal(f.engine.state.records.filter(record => record.classification === 'eligible').length, 10);
+    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), rows.slice(0, 20).map(record => record.id));
+    let continuations = 0;
+    while (f.engine.state.pendingCount) {
+      await f.continueReview();
+      assert.ok(++continuations <= 14);
+    }
     assert.equal(f.engine.state.pendingCount, 0);
     assert.equal(f.engine.state.records.length, 157);
     assert.equal(f.engine.raw.size, 157);
@@ -338,9 +374,305 @@ describe('all plausible candidates are checked without a review cap', () => {
     assert.equal(f.calls.length, before);
     assert.equal(f.patches().length, 0);
     const getsBefore = f.calls.filter(call => call.action === 'get').length;
-    await f.continueReview();
+    await f.refreshReview();
     assert.equal(f.calls.filter(call => call.action === 'get').length, getsBefore);
     assert.equal(f.engine.state.pendingCount, 0);
+  });
+});
+
+describe('deletion capacity and identity-only review refresh', () => {
+  test('the next detail cannot spend the deletion reserve, but checked chats remain deletable', async () => {
+    const retryAt = NOW + 60 * 60 * 1000;
+    const f = fixture();
+    f.api.onCapacity = async () => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: retryAt, projectRequests: 1 });
+    await f.scan();
+    assert.equal(f.record(A).classification, 'eligible');
+    assert.equal(f.record(B).classification, 'pending');
+    assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
+    assert.equal(f.engine.state.scanRetryAt, retryAt);
+    assert.equal(f.engine.state.errorCode, null);
+    assert.equal(f.engine.state.retryAt, null);
+    assert.equal(f.engine.state.reviewExpiresAt, NOW + 30 * 60 * 1000);
+    assert.deepEqual(f.calls.filter(call => call.action === 'get').map(call => call.id), [A]);
+    const scanId = f.engine.state.scanId;
+    const before = f.calls.length;
+    assert.throws(() => f.engine.startContinue({ scanId }), error => error.code === 'SCAN_RESERVE' && error.retryAt === retryAt);
+    assert.equal(f.engine.state.scanId, scanId);
+    assert.equal(f.engine.state.completedScan, true);
+    assert.equal(f.calls.length, before);
+    await f.remove([A]);
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
+    assert.equal(f.record(B).classification, 'pending');
+  });
+
+  test('fresh Project request cost is included only when Project exclusion is enabled', async () => {
+    for (const keepProjects of [true, false]) {
+      const f = fixture({ normal: [row(A)], capacity: { allowed: true, reason: 'paced', remaining: 6, retryAt: NOW + 10000, nextWindowSlotAt: NOW + 60000, projectRequests: 2 } });
+      await f.scan(false, 30, { keepProjects });
+      assert.equal(f.record(A).classification, keepProjects ? 'pending' : 'eligible');
+      assert.equal(f.calls.filter(call => call.action === 'get').length, keepProjects ? 0 : 1);
+      assert.equal(f.engine.state.reviewReason, keepProjects ? 'deletion-reserve' : 'complete');
+    }
+  });
+
+  test('the reserve deadline waits for enough slots rather than the first slot to expire', async () => {
+    const firstSlot = NOW + 60000;
+    const enoughSlots = NOW + 180000;
+    const f = fixture();
+    f.api.onCapacity = async minimum => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: firstSlot, capacityRetryAt: minimum ? enoughSlots : 0, projectRequests: 1 });
+    await f.scan();
+    assert.equal(f.engine.state.scanRetryAt, enoughSlots);
+    assert.deepEqual(f.api.capacityArguments, [undefined, undefined, 11]);
+    f.setTime(firstSlot);
+    const before = f.calls.length;
+    assert.throws(() => f.engine.startContinue({ scanId: f.engine.state.scanId }), error => error.code === 'SCAN_RESERVE' && error.retryAt === enoughSlots);
+    assert.equal(f.calls.length, before);
+    f.setTime(enoughSlots);
+    f.api.onCapacity = null;
+    f.api.capacity.remaining = 11;
+    f.api.onIdentity = async () => { f.api.capacity.remaining--; };
+    f.api.onGet = async id => { f.api.capacity.remaining--; return f.api.details.get(id); };
+    await f.continueReview();
+    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.record(B).classification, 'eligible');
+    assert.equal(f.api.capacity.remaining, 8);
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('a stale forecast after deletion checkpoints before spending another identity request', async () => {
+    const firstForecast = NOW + 60000;
+    const refreshedForecast = NOW + 180000;
+    const f = fixture();
+    f.api.onCapacity = async minimum => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: firstForecast, capacityRetryAt: minimum ? firstForecast : 0, projectRequests: 1 });
+    await f.scan();
+    await f.remove([A]);
+    f.setTime(firstForecast);
+    f.api.onCapacity = async minimum => ({ allowed: true, reason: null, remaining: 1, retryAt: 0, nextWindowSlotAt: firstForecast + 10000, capacityRetryAt: minimum ? refreshedForecast : 0, projectRequests: 1 });
+    const before = f.calls.length;
+    await f.continueReview();
+    assert.deepEqual(f.calls.slice(before), []);
+    assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
+    assert.equal(f.engine.state.scanRetryAt, refreshedForecast);
+    assert.equal(f.api.capacityArguments.at(-1), 8);
+    assert.equal(f.record(A).result, 'deleted');
+    assert.equal(f.record(B).classification, 'pending');
+    f.setTime(refreshedForecast);
+    f.api.onCapacity = null;
+    f.api.capacity.remaining = 8;
+    f.api.onIdentity = async () => { f.api.capacity.remaining--; };
+    f.api.onGet = async id => { f.api.capacity.remaining--; return f.api.details.get(id); };
+    await f.continueReview();
+    assert.equal(f.record(B).classification, 'eligible');
+    assert.equal(f.engine.state.pendingCount, 0);
+    assert.equal(f.api.capacity.remaining, 5);
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
+  });
+
+  test('ready or elapsed forecasts checkpoint once without a past deadline or busy retry', async () => {
+    for (const capacityRetryAt of [0, NOW - 1]) {
+      const f = fixture({ normal: [row(A)] });
+      f.api.onCapacity = async () => ({ allowed: true, reason: null, remaining: 6, retryAt: 0, nextWindowSlotAt: 0, capacityRetryAt, projectRequests: 1 });
+      await f.scan();
+      assert.equal(f.engine.state.phase, 'ready');
+      assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
+      assert.equal(f.engine.state.scanRetryAt, null);
+      assert.deepEqual(f.api.capacityArguments, [undefined, 8]);
+      assert.equal(f.calls.some(call => call.action === 'get'), false);
+    }
+  });
+
+  test('a global limit appearing in the forecast still reaches the normal request guard', async () => {
+    for (const reason of ['budget', 'cooldown']) {
+      const entered = deferred();
+      const f = fixture({ normal: [row(A)] });
+      const error = reason === 'budget' ? budgetError() : Object.assign(new ApiError('Saved server cooldown', 'RATE_LIMIT', 429), { requestSent: false, retryAt: NOW + 60000 });
+      f.api.onCapacity = async minimum => ({ allowed: !minimum, reason: minimum ? reason : null, remaining: 6, retryAt: minimum ? error.retryAt : 0, nextWindowSlotAt: error.retryAt, capacityRetryAt: minimum ? error.retryAt : 0, projectRequests: 1 });
+      f.api.onGet = async (_id, { signal }) => {
+        const pause = f.api.onScanPause(error, signal);
+        entered.resolve();
+        await pause;
+      };
+      f.engine.startScan();
+      if (reason === 'budget') {
+        await f.engine.job;
+        assert.equal(f.engine.state.phase, 'ready');
+        assert.equal(f.engine.state.reviewReason, 'request-budget');
+        assert.equal(f.engine.state.errorCode, 'REQUEST_BUDGET');
+      } else {
+        await entered.promise;
+        assert.equal(f.engine.state.phase, 'paused');
+        assert.equal(f.engine.state.pause.code, 'RATE_LIMIT');
+        assert.notEqual(f.engine.state.reviewReason, 'deletion-reserve');
+        f.engine.cancel();
+        await f.engine.job;
+      }
+      assert.equal(f.patches().length, 0);
+    }
+  });
+
+  test('missing or malformed shared capacity cannot silently bypass the reserve', async () => {
+    for (const tamper of [
+      f => { f.api.requestCapacity = undefined; },
+      f => { f.api.capacity.remaining = -1; },
+      f => { f.api.capacity.projectRequests = null; }
+    ]) {
+      const f = fixture();
+      tamper(f);
+      await f.scan();
+      assert.equal(f.engine.state.phase, 'error');
+      assert.equal(f.engine.state.errorCode, 'TRAFFIC_GUARD');
+      assert.equal(f.engine.state.completedScan, false);
+      assert.equal(f.calls.some(call => call.action === 'get'), false);
+      assert.equal(f.patches().length, 0);
+    }
+  });
+
+  test('a server cooldown takes precedence over the reserve and cannot publish an unrestricted batch', async () => {
+    const entered = deferred();
+    const f = fixture({ capacity: { allowed: false, reason: 'cooldown', remaining: 0, retryAt: NOW + 60000, nextWindowSlotAt: NOW + 60000, projectRequests: 1 } });
+    const error = Object.assign(new ApiError('Saved server cooldown', 'RATE_LIMIT', 429), { retryAt: NOW + 60000, requestSent: false });
+    f.api.onGet = async (_id, { signal }) => {
+      const pause = f.api.onScanPause(error, signal);
+      entered.resolve();
+      await pause;
+      throw new Error('Canceled scan must never reach this point');
+    };
+    f.engine.startScan();
+    await entered.promise;
+    assert.equal(f.engine.state.phase, 'paused');
+    assert.equal(f.engine.state.pause.code, 'RATE_LIMIT');
+    assert.equal(f.engine.state.reviewReason, null);
+    assert.equal(f.engine.state.completedScan, false);
+    f.engine.cancel();
+    await f.engine.job;
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('refresh renews expired checked rows without requesting a pending detail or inventory', async () => {
+    const rows = Array.from({ length: 12 }, (_, index) => row(idFor(index + 1)));
+    const f = fixture({ normal: rows });
+    await f.scan();
+    const scanId = f.engine.state.scanId;
+    const policy = f.engine.policy;
+    const pendingIds = f.engine.state.records.filter(record => record.classification === 'pending').map(record => record.id);
+    const cursor = f.engine.reviewCursor;
+    f.setTime(NOW + 31 * 60 * 1000);
+    assert.throws(() => f.engine.startDelete({ ids: [A], scanId, confirmation: 'DELETE 1' }), error => error.code === 'STALE');
+    const before = f.calls.length;
+    const capacityBefore = f.api.capacityCalls;
+    await f.refreshReview();
+    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
+    assert.equal(f.api.capacityCalls, capacityBefore);
+    assert.deepEqual(f.engine.state.records.filter(record => record.classification === 'pending').map(record => record.id), pendingIds);
+    assert.equal(f.engine.reviewCursor, cursor);
+    assert.equal(f.engine.policy, policy);
+    assert.notEqual(f.engine.state.scanId, scanId);
+    assert.equal(f.engine.state.reviewReason, 'refreshed');
+    assert.equal(f.engine.state.reviewExpiresAt, NOW + 61 * 60 * 1000);
+    assert.equal(f.patches().length, 0);
+    await f.remove([A]);
+    const afterDeletion = f.calls.length;
+    await f.refreshReview();
+    assert.deepEqual(f.calls.slice(afterDeletion).map(call => call.action), ['identity']);
+    assert.equal(f.record(A).result, 'deleted');
+    assert.equal(f.engine.state.pendingCount, 2);
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
+  });
+
+  test('refresh can use deletion-reserved capacity without clearing the check-more deadline', async () => {
+    const retryAt = NOW + 60 * 60 * 1000;
+    const f = fixture();
+    f.api.onCapacity = async () => ({ allowed: true, reason: null, remaining: f.api.capacityCalls === 1 ? 10 : 9, retryAt: 0, nextWindowSlotAt: retryAt, projectRequests: 1 });
+    await f.scan();
+    const before = f.calls.length;
+    await f.refreshReview();
+    assert.deepEqual(f.calls.slice(before).map(call => call.action), ['identity']);
+    assert.equal(f.engine.state.pendingCount, 1);
+    assert.equal(f.engine.state.scanRetryAt, retryAt);
+    assert.throws(() => f.engine.startContinue({ scanId: f.engine.state.scanId }), error => error.code === 'SCAN_RESERVE');
+    assert.equal(f.patches().length, 0);
+  });
+});
+
+describe('local budget denial preserves a review without resuming deletion', () => {
+  test('a real local-budget denial during scanning publishes checked rows and keeps the deadline', async () => {
+    const f = fixture();
+    const error = budgetError();
+    f.api.onCapacity = async () => ({ allowed: false, reason: 'budget', remaining: 0, retryAt: error.retryAt, nextWindowSlotAt: error.retryAt, projectRequests: 1 });
+    f.api.onGet = async (id, { signal }) => {
+      if (id === B) return f.api.onScanPause(error, signal);
+      return f.api.details.get(id);
+    };
+    await f.scan();
+    assert.equal(f.engine.state.phase, 'ready');
+    assert.equal(f.engine.state.reviewReason, 'request-budget');
+    assert.equal(f.engine.state.error, null);
+    assert.equal(f.engine.state.errorCode, 'REQUEST_BUDGET');
+    assert.equal(f.engine.state.retryAt, error.retryAt);
+    assert.equal(f.record(A).classification, 'eligible');
+    assert.equal(f.record(B).classification, 'pending');
+    assert.equal(f.engine.state.pendingCount, 1);
+    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), failure => failure.code === 'REQUEST_BUDGET');
+    assert.equal(f.patches().length, 0);
+  });
+
+  test('an unsent deletion-budget denial preserves prior results and requires fresh approval after waiting', async () => {
+    const f = fixture();
+    await f.scan();
+    const originalScan = f.engine.state.scanId;
+    const error = budgetError();
+    f.api.onSubmitGate = async id => { if (id === B) throw error; };
+    await f.remove([A, B]);
+    assert.equal(f.engine.state.phase, 'ready');
+    assert.equal(f.engine.state.reviewReason, 'request-budget');
+    assert.notEqual(f.engine.state.scanId, originalScan);
+    assert.equal(f.engine.state.completedScan, true);
+    assert.equal(f.record(A).result, 'deleted');
+    assert.equal(f.record(B).result, null);
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
+    const before = f.calls.length;
+    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), failure => failure.code === 'REQUEST_BUDGET');
+    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), failure => failure.code === 'REQUEST_BUDGET');
+    assert.equal(f.calls.length, before);
+    f.setTime(error.retryAt);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
+    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: 'DELETE 1' }), failure => failure.code === 'STALE');
+    f.api.onSubmitGate = null;
+    const beforeRefresh = f.calls.length;
+    await f.refreshReview();
+    assert.deepEqual(f.calls.slice(beforeRefresh).map(call => call.action), ['identity']);
+    assert.equal(f.record(A).result, 'deleted');
+    assert.equal(f.record(B).result, null);
+    assert.equal(f.engine.state.errorCode, null);
+    assert.throws(() => f.engine.startDelete({ ids: [B], scanId: f.engine.state.scanId, confirmation: '' }), failure => failure.code === 'CONFIRMATION');
+    await f.remove([B]);
+    assert.deepEqual(f.patches().map(call => call.id), [A, B]);
+  });
+
+  test('a submitted mutation stays uncertain even if its error resembles an unsent budget denial', async () => {
+    const f = fixture();
+    await f.scan();
+    f.api.onDelete = async () => { throw budgetError(); };
+    await f.remove([A, B]);
+    assert.equal(f.record(A).result, 'unknown');
+    assert.equal(f.record(B).result, null);
+    assert.equal(f.engine.state.phase, 'error');
+    assert.equal(f.engine.state.completedScan, false);
+    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
+    assert.deepEqual(f.patches().map(call => call.id), [A]);
+  });
+
+  test('an actual server cooldown before submission remains a hard stop', async () => {
+    const f = fixture();
+    await f.scan();
+    f.api.onSubmitGate = async () => { throw Object.assign(new ApiError('ChatGPT cooldown', 'RATE_LIMIT', 429), { retryAt: NOW + 60000, requestSent: false }); };
+    await f.remove([A]);
+    assert.equal(f.engine.state.phase, 'error');
+    assert.equal(f.record(A).result, 'failed');
+    assert.equal(f.engine.state.errorCode, 'RATE_LIMIT');
+    assert.throws(() => f.engine.startRefreshReview({ scanId: f.engine.state.scanId }), error => error.code === 'STALE');
+    assert.equal(f.patches().length, 0);
   });
 });
 
@@ -695,7 +1027,7 @@ describe('read-only scan pauses require an explicit resume', () => {
   });
 
   for (const code of ['RATE_LIMIT', 'REQUEST_BUDGET']) {
-    test(`${code} during a deletion read stops the batch and cannot be resumed`, async () => {
+    test(`${code} without proof of an unsent budget denial stops the deletion batch`, async () => {
       const f = fixture();
       await f.scan();
       const error = Object.assign(new ApiError('Wait before sending more requests', code, code === 'RATE_LIMIT' ? 429 : 0), { retryAt: NOW + 60000 });

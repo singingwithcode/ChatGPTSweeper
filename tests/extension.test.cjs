@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, '..');
 const backgroundSource = fs.readFileSync(path.join(root, 'background.js'), 'utf8');
 const contentSource = fs.readFileSync(path.join(root, 'content.js'), 'utf8');
 const ID = 'abcdefghijklmnopabcdefghijklmnop';
-const CLIENT_VERSION = '1.3.0';
+const CLIENT_VERSION = '1.4.0';
 const extensionURL = resource => `chrome-extension://${ID}/${resource.replace(/^\/+/, '')}`;
 const plain = value => JSON.parse(JSON.stringify(value));
 
@@ -60,6 +60,7 @@ function contentFixture(options = {}) {
     constructor(value) { constructors++; engineOptions = value; engine = this; this.state = { version: CLIENT_VERSION, phase: 'idle', records: [], completedScan: false }; }
     startScan(value) { calls.push({ action: 'START_SCAN', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
     startContinue(value) { calls.push({ action: 'CONTINUE_SCAN', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
+    startRefreshReview(value) { calls.push({ action: 'REFRESH_REVIEW', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
     finishReview() { calls.push({ action: 'REVIEW_CHECKED' }); if (options.commandError) throw options.commandError; this.state.phase = 'ready'; }
     startDelete(value) { calls.push({ action: 'DELETE', args: plain(value) }); if (options.commandError) throw options.commandError; this.state.phase = 'deleting'; }
     resumeScan() { calls.push({ action: 'RESUME_SCAN' }); if (options.commandError) throw options.commandError; this.state.phase = 'scanning'; }
@@ -186,6 +187,18 @@ describe('service-worker request allocation is shared and restricted', () => {
     assert.deepEqual(f.storage, {});
   });
 
+  test('the worker forwards a requested capacity forecast without spending or changing saved requests', async () => {
+    const f = backgroundFixture();
+    const reserved = await f.message({ channel: 'project-keeper-traffic', action: 'RESERVE_REQUEST' }, contentSender);
+    assert.equal(reserved.response.state.remaining, 119);
+    const before = plain(f.storage);
+    const result = await f.message({ channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE', minimumRemaining: 120 }, reviewSender);
+    assert.equal(result.response.ok, true);
+    assert.equal(result.response.state.used, 1);
+    assert.equal(result.response.state.capacityRetryAt, reserved.response.state.nextWindowSlotAt);
+    assert.deepEqual(f.storage, before);
+  });
+
   test('a rate limit from one authorized tab blocks all other tabs', async () => {
     const f = backgroundFixture();
     const retryAt = Date.now() + 7200000;
@@ -249,6 +262,15 @@ describe('content-script control boundary', () => {
     assert.deepEqual(f.calls, [{ action: 'CONTINUE_SCAN', args: { scanId: 'reviewed-scan-42' } }, { action: 'REVIEW_CHECKED' }]);
   });
 
+  test('refreshing checked chats forwards only the reviewed identity and cannot imply continued scanning or deletion', () => {
+    const f = contentFixture();
+    const result = f.message({ channel: 'project-keeper', action: 'REFRESH_REVIEW', clientVersion: CLIENT_VERSION,
+      scanId: 'checked-review-42', ids: ['injected-selection'], confirmation: 'DELETE 1',
+      keepPinned: false, keepProjects: false, minAgeDays: 0, scanRetryAt: 0, retryAt: 0 });
+    assert.equal(result.responses[0].ok, true);
+    assert.deepEqual(f.calls, [{ action: 'REFRESH_REVIEW', args: { scanId: 'checked-review-42' } }]);
+  });
+
   test('rejects foreign senders and every source other than this extension review page', () => {
     const f = contentFixture();
     for (const sender of [
@@ -262,7 +284,7 @@ describe('content-script control boundary', () => {
       { id: ID, url: 'not a URL' },
       {}
     ]) {
-      for (const action of ['START_SCAN', 'CONTINUE_SCAN', 'REVIEW_CHECKED', 'RESUME_SCAN', 'DELETE']) {
+      for (const action of ['START_SCAN', 'CONTINUE_SCAN', 'REFRESH_REVIEW', 'REVIEW_CHECKED', 'RESUME_SCAN', 'DELETE']) {
         const result = f.message({ channel: 'project-keeper', action, clientVersion: CLIENT_VERSION, ids: ['bad'] }, sender);
         assert.equal(result.responses.length, 0, `Unexpected ${action} response for ${JSON.stringify(sender)}`);
       }
@@ -294,11 +316,11 @@ describe('content-script control boundary', () => {
 
   test('old, missing, and unexpected client versions cannot change scan, review or deletion state', () => {
     const f = contentFixture();
-    for (const clientVersion of [undefined, null, '1.0.0', '1.1.0', '1.1.1', '1.1.2', '1.2.0', '1.1', '1.4.0', 1.1]) {
-      for (const action of ['START_SCAN', 'CONTINUE_SCAN', 'REVIEW_CHECKED', 'RESUME_SCAN', 'DELETE']) {
+    for (const clientVersion of [undefined, null, '1.0.0', '1.1.0', '1.1.1', '1.1.2', '1.2.0', '1.3.0', '1.1', '9.9.9', 1.1]) {
+      for (const action of ['START_SCAN', 'CONTINUE_SCAN', 'REFRESH_REVIEW', 'REVIEW_CHECKED', 'RESUME_SCAN', 'DELETE']) {
         const result = f.message({ channel: 'project-keeper', action, clientVersion });
         assert.equal(result.responses[0].ok, false);
-        assert.match(result.responses[0].error, /updated|1\.3\.0/i);
+        assert.match(result.responses[0].error, /updated|1\.4\.0/i);
       }
     }
     assert.equal(f.calls.length, 0);

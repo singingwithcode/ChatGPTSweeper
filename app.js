@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const ageOptions = new Set([1, 2, 3, 4, 15, 30, 60, 90, 180, 365]);
   const DAY_MS = 24 * 60 * 60 * 1000;
   const params = new URLSearchParams(location.search);
@@ -11,6 +11,7 @@
   const $ = (id) => document.getElementById(id);
   const busyPhases = new Set(['scanning', 'deleting', 'stopping', 'paused']);
   const requestLimitCodes = new Set(['RATE_LIMIT', 'REQUEST_BUDGET']);
+  const reviewReasons = new Set(['complete', 'batch-ready', 'deletion-reserve', 'manual', 'refreshed', 'request-budget']);
   const tabs = ['eligible', 'protected', 'unverified', 'pending', 'activity'];
   const selected = new Set();
   let state = {
@@ -18,6 +19,7 @@
     progress: { current: 0, total: 0, message: '' },
     records: [], events: [], error: null, errorCode: null, retryAt: null, pause: null,
     pendingCount: 0, inventoryComplete: false, deletionBatchLimit: 10, operationCompleted: false,
+    reviewReason: null, scanRetryAt: null, reviewExpiresAt: null,
     historyNotice: null, includeArchived: false, keepPinned: true, keepProjects: true, completedScan: false, minAgeDays: 30, cutoffAt: null,
   };
   let activeTab = 'eligible';
@@ -40,14 +42,18 @@
   const number = (value) => Number(value || 0).toLocaleString();
   const canInteract = () => connected && state.version === VERSION && !versionMismatch && !pending && !busyPhases.has(state.phase) && !waitingForRequestLimit(state);
   const hasScanPolicy = () => !!state.scanId && ageOptions.has(state.minAgeDays) && !!parseDate(state.cutoffAt);
-  const canSelect = () => canInteract() && state.phase === 'ready' && state.completedScan === true && hasScanPolicy();
+  // Reviewing a saved selection is local. A request wait or expired review only blocks the final network action.
+  const canSelect = () => connectedVersion() && state.phase === 'ready' && state.completedScan === true && hasScanPolicy();
+  const canDelete = () => canSelect() && !waitingForRequestLimit(state) && reviewIsCurrent(state);
   const isEligible = (record) => record.classification === 'eligible' && (state.keepPinned === false || record.pinned === false) && !record.result;
   const connectedVersion = () => connected && state.version === VERSION && !versionMismatch && !pending;
   const canReviewChecked = () => connectedVersion() && ['scanning', 'paused'].includes(state.phase) && state.inventoryComplete === true;
   const remainingEligible = (source) => source.records.filter((record) => record.classification === 'eligible' && !record.result).length;
-  const hasContinuation = (source) => source.inventoryComplete === true && ((source.phase === 'ready' && source.completedScan === true && (source.pendingCount > 0 || remainingEligible(source) > 0))
-    || (source.phase === 'done' && source.operationCompleted === true && !source.error && !source.errorCode && (source.pendingCount > 0 || remainingEligible(source) > 0)));
-  const canContinue = () => canInteract() && hasScanPolicy() && hasContinuation(state);
+  const hasSavedReview = (source) => source.inventoryComplete === true && ((source.phase === 'ready' && source.completedScan === true)
+    || (source.phase === 'done' && source.operationCompleted === true && !source.error && !source.errorCode));
+  const hasContinuation = (source) => hasSavedReview(source) && source.pendingCount > 0;
+  const canContinue = () => canInteract() && hasScanPolicy() && hasContinuation(state) && !waitingForScanCapacity(state);
+  const canRefreshReview = () => canInteract() && hasScanPolicy() && hasSavedReview(state);
   const text = (element, value) => { element.textContent = value == null ? '' : String(value); };
   const make = (tag, className, value) => {
     const el = document.createElement(tag);
@@ -82,6 +88,14 @@
     return requestLimitCodes.has(source.errorCode) && (!validDeadline(source.retryAt) || source.retryAt > Date.now());
   }
 
+  function waitingForScanCapacity(source) {
+    return !!validDeadline(source.scanRetryAt) && source.scanRetryAt > Date.now();
+  }
+
+  function reviewIsCurrent(source) {
+    return !!validDeadline(source.reviewExpiresAt) && source.reviewExpiresAt > Date.now();
+  }
+
   function canResume() {
     return !isDemo && connected && state.version === VERSION && !versionMismatch && !pending
       && state.phase === 'paused' && requestLimitCodes.has(state.pause?.code)
@@ -91,7 +105,7 @@
   function remainingLabel(until) {
     if (!validDeadline(until)) return 'Waiting for a retry time';
     const seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
-    if (!seconds) return 'Ready for manual resume';
+    if (!seconds) return 'Wait ended';
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
     const rest = seconds % 60;
@@ -99,13 +113,18 @@
   }
 
   function requestLimitMessage(source) {
-    const base = typeof source.error === 'string' && source.error.trim() ? source.error
-      : source.errorCode === 'REQUEST_BUDGET' ? 'The extension’s hourly request allowance has been reached.' : 'ChatGPT has limited requests from this account.';
+    const localBudget = source.errorCode === 'REQUEST_BUDGET';
+    const base = localBudget
+      ? 'Project Keeper reached its own hourly request allowance. This pause is not a ChatGPT 429 response.'
+      : 'ChatGPT returned a request-limit response.';
     const until = validDeadline(source.retryAt);
-    const wait = !until ? 'No retry time is available. Leave the extension stopped while your account is affected.'
-      : until > Date.now() ? `Wait until ${cutoffLabel(until)} (${remainingLabel(until)} remaining). No requests will restart automatically.`
-      : 'The recorded wait has ended. This does not confirm that an account restriction has cleared. Nothing restarts automatically.';
-    return `${base} ${wait} If ChatGPT messaging is affected, stop or disable Project Keeper and refresh ChatGPT.`;
+    const wait = !until ? 'A request retry time is not available; network actions remain paused.'
+      : until > Date.now() ? `Network actions can be tried after ${cutoffLabel(until)} (${remainingLabel(until)} remaining).`
+      : localBudget ? 'The recorded wait has ended. You can choose your next action.'
+      : 'The recorded wait has ended. This does not confirm that ChatGPT’s restriction has cleared.';
+    const review = source.phase === 'ready' ? ' You can select checked chats and open the deletion review while waiting.' : '';
+    const help = localBudget ? '' : ' If ChatGPT messaging is affected, stop or disable Project Keeper and refresh ChatGPT.';
+    return `${base} ${wait}${review} Nothing resumes or deletes automatically.${help}`;
   }
 
   function policySummary() {
@@ -159,7 +178,7 @@
 
   function anonymousDiagnostics() {
     const counts = recordCounts();
-    const safeCodes = new Set(['RATE_LIMIT', 'REQUEST_BUDGET', 'NETWORK', 'TIMEOUT', 'SCHEMA', 'INCOMPLETE', 'ACCOUNT', 'IDENTITY', 'VERSION', 'STALE', 'CANCELLED', 'ABORTED', 'NOT_FOUND', 'SELECTION']);
+    const safeCodes = new Set(['RATE_LIMIT', 'REQUEST_BUDGET', 'SCAN_RESERVE', 'NETWORK', 'TIMEOUT', 'SCHEMA', 'INCOMPLETE', 'ACCOUNT', 'IDENTITY', 'VERSION', 'STALE', 'CANCELLED', 'ABORTED', 'NOT_FOUND', 'SELECTION']);
     return {
       application: 'Project Keeper', uiVersion: VERSION, engineVersion: observedEngineVersion || 'unavailable',
       connected, phase: Object.hasOwn(phaseNames, state.phase) ? state.phase : 'unknown',
@@ -167,6 +186,8 @@
       operationCompleted: state.operationCompleted === true, keepPinned: state.keepPinned === true, keepProjectsAndCustomGPTs: state.keepProjects === true,
       minAgeDays: ageOptions.has(state.minAgeDays) ? state.minAgeDays : null, includeArchived: state.includeArchived === true,
       deletionBatchLimit: state.deletionBatchLimit,
+      reviewReason: reviewReasons.has(state.reviewReason) ? state.reviewReason : null,
+      checkedReviewCurrent: reviewIsCurrent(state), waitingForScanCapacity: waitingForScanCapacity(state),
       counts: { eligible: counts.eligible, excluded: counts.protected, couldNotCheck: counts.unverified, pending: counts.pending, deleted: counts.deleted, other: counts.other },
       couldNotCheckReasons: reasonCounts(),
       errorCode: safeCodes.has(state.errorCode) ? state.errorCode : state.errorCode ? 'OTHER' : null,
@@ -242,6 +263,9 @@
     result.historyNotice = typeof next.historyNotice === 'string' && next.historyNotice.trim() ? next.historyNotice : null;
     result.errorCode = typeof next.errorCode === 'string' ? next.errorCode : null;
     result.retryAt = validDeadline(next.retryAt);
+    result.reviewReason = reviewReasons.has(next.reviewReason) ? next.reviewReason : null;
+    result.scanRetryAt = validDeadline(next.scanRetryAt);
+    result.reviewExpiresAt = validDeadline(next.reviewExpiresAt);
     result.pause = next.pause && typeof next.pause === 'object' ? {
       code: requestLimitCodes.has(next.pause.code) ? next.pause.code : null,
       until: validDeadline(next.pause.until), message: typeof next.pause.message === 'string' ? next.pause.message : '',
@@ -282,7 +306,7 @@
     if (isDemo) throw new Error('Preview mode cannot connect to ChatGPT or delete chats.');
     if (!Number.isSafeInteger(tabId) || tabId < 0) throw new Error('Open ChatGPT in a tab, then click the Project Keeper extension icon in that tab.');
     if (!globalThis.chrome?.tabs?.sendMessage) throw new Error('Load this folder as a Chrome extension, then open it using its toolbar icon on ChatGPT.');
-    if (['START_SCAN', 'DELETE', 'RESUME_SCAN', 'REVIEW_CHECKED', 'CONTINUE_SCAN'].includes(action)) {
+    if (['START_SCAN', 'DELETE', 'RESUME_SCAN', 'REVIEW_CHECKED', 'CONTINUE_SCAN', 'REFRESH_REVIEW'].includes(action)) {
       // Recheck the injected script now, not only the version observed by polling.
       // In particular, never send a DELETE command to a v1.0 script that lacks the new policy.
       if (state.version !== VERSION || versionMismatch) throw rejectVersion();
@@ -293,8 +317,11 @@
       if (action === 'REVIEW_CHECKED' && (!['scanning', 'paused'].includes(state.phase) || state.inventoryComplete !== true)) {
         throw new Error('The chat inventory must finish loading before checked chats can be reviewed.');
       }
-      if (action === 'CONTINUE_SCAN' && (!hasContinuation(state) || !hasScanPolicy() || waitingForRequestLimit(state))) {
-        throw new Error('This saved review cannot continue yet. Review its current status and any request wait.');
+      if (action === 'CONTINUE_SCAN' && (!hasContinuation(state) || !hasScanPolicy() || waitingForRequestLimit(state) || waitingForScanCapacity(state))) {
+        throw new Error('More checks are not available yet. You can still review the chats already checked.');
+      }
+      if (action === 'REFRESH_REVIEW' && (!hasSavedReview(state) || !hasScanPolicy() || waitingForRequestLimit(state))) {
+        throw new Error('This checked review cannot be refreshed yet. Review its current status and any request wait.');
       }
       const preflight = readResponse(await chrome.tabs.sendMessage(tabId, { channel: 'project-keeper', action: 'GET_STATE', clientVersion: VERSION }));
       if (action === 'RESUME_SCAN') {
@@ -320,15 +347,21 @@
           error.retryAt = preflight.retryAt;
           throw error;
         }
-        throw new Error(preflight.phase === 'paused' ? 'This scan is paused. Use Resume scan after the wait, or Stop scan.' : 'An operation is already in progress. Wait for it to finish or stop it.');
+        throw new Error(preflight.phase === 'paused' ? 'This scan is paused. Review checked chats now if the inventory is complete, or use Resume checking after the wait.' : 'An operation is already in progress. Wait for it to finish or stop it.');
       }
-      if (action === 'CONTINUE_SCAN' && (preflight.scanId !== extra.scanId || !samePolicy(preflight, state) || !hasContinuation(preflight))) {
+      if (action === 'CONTINUE_SCAN' && (preflight.scanId !== extra.scanId || !samePolicy(preflight, state) || !hasContinuation(preflight) || waitingForScanCapacity(preflight))) {
         applyState(preflight);
-        throw new Error('This saved review has changed or the previous operation did not finish. It cannot be renewed from this state.');
+        throw new Error(waitingForScanCapacity(preflight) ? 'More checks are waiting for request capacity. You can still review the chats already checked.' : 'This saved review has changed or the previous operation did not finish. Review the current state before checking more chats.');
+      }
+      if (action === 'REFRESH_REVIEW' && (preflight.scanId !== extra.scanId || !samePolicy(preflight, state) || !hasSavedReview(preflight))) {
+        applyState(preflight);
+        throw new Error('This saved review changed or the previous operation did not finish. Review the current state before refreshing checked chats.');
       }
       if (action === 'DELETE' && (preflight.phase !== 'ready' || preflight.scanId !== extra.scanId || preflight.completedScan !== true
-        || !samePolicy(preflight, state) || !Array.isArray(extra.ids) || extra.ids.length > state.deletionBatchLimit)) {
-        throw new Error('This review, its rules, or its batch selection has changed. Review the current state before deleting chats.');
+        || !samePolicy(preflight, state) || !reviewIsCurrent(preflight) || !Array.isArray(extra.ids) || extra.ids.length < 1
+        || extra.ids.length > Math.min(preflight.deletionBatchLimit || 10, state.deletionBatchLimit))) {
+        applyState(preflight);
+        throw new Error(!reviewIsCurrent(preflight) ? 'This checked review has expired. Use Refresh checked review, then select and confirm a new batch. Pending chats do not need to be checked first.' : 'This review, its rules, or its batch selection has changed. Review the current state before deleting chats.');
       }
     }
     const response = await chrome.tabs.sendMessage(tabId, { channel: 'project-keeper', action, clientVersion: VERSION, ...extra });
@@ -363,9 +396,11 @@
   function scheduleCountdown() {
     clearTimeout(countdownTimer);
     if (disposed || isDemo) return;
-    const deadline = state.phase === 'paused' ? validDeadline(state.pause?.until)
-      : requestLimitCodes.has(state.errorCode) ? validDeadline(state.retryAt) : null;
-    if (deadline && deadline > Date.now()) {
+    const deadlines = [state.phase === 'paused' ? validDeadline(state.pause?.until) : null,
+      requestLimitCodes.has(state.errorCode) ? validDeadline(state.retryAt) : null,
+      hasSavedReview(state) ? validDeadline(state.scanRetryAt) : null,
+      state.phase === 'ready' ? validDeadline(state.reviewExpiresAt) : null];
+    if (deadlines.some((deadline) => deadline && deadline > Date.now())) {
       countdownTimer = setTimeout(() => { render(); scheduleCountdown(); }, 1000);
     }
   }
@@ -395,6 +430,7 @@
         state = { ...state, error: safeError(error), errorCode: error.code, retryAt: validDeadline(error.retryAt) };
         if (state.phase === 'paused') state.pause = { code: error.code, until: validDeadline(error.retryAt), message: safeError(error) };
       }
+      if (error?.code === 'SCAN_RESERVE') state = { ...state, scanRetryAt: validDeadline(error.retryAt) };
       actionError = safeError(error);
       render();
     } finally {
@@ -433,13 +469,13 @@
     text($('age-unit'), Number($('minimum-age').value) === 1 ? 'day ago' : 'days ago');
     const changedSettings = !!state.scanId && ($('include-archived').checked !== state.includeArchived || Number($('minimum-age').value) !== state.minAgeDays
       || $('keep-pinned').checked !== state.keepPinned || $('keep-projects').checked !== state.keepProjects);
-    text($('next-scan-note'), limitedFailure ? 'Leave the extension stopped while your account is affected.' : changedSettings ? 'Settings changed. Scan again to apply them; the current review keeps its original rules.' : 'These settings apply to the next scan.');
+    text($('next-scan-note'), changedSettings ? 'Settings changed. Scan again to apply them; the current review keeps its original rules.' : 'These settings apply to the next scan.');
     $('next-scan-note').classList.toggle('settings-changed', changedSettings);
     $('scan-policy').hidden = !hasScanPolicy();
     $('history-note').hidden = !state.historyNotice;
     text($('history-note'), state.historyNotice);
     $('batch-limit-note').hidden = !state.completedScan;
-    text($('batch-limit-note'), `All eligible chats can be listed. Select at most ${number(state.deletionBatchLimit)} per deletion batch.${counts.pending ? ` ${number(counts.pending)} ${counts.pending === 1 ? 'chat is' : 'chats are'} still Pending and cannot be selected yet.` : ''}`);
+    text($('batch-limit-note'), `Select at most ${number(state.deletionBatchLimit)} eligible chats per deletion batch.${counts.pending ? ` ${number(counts.pending)} ${counts.pending === 1 ? 'chat is' : 'chats are'} still Pending. Their checks do not need to finish before you delete a checked batch.` : ''}`);
     if (hasScanPolicy()) {
       text($('scan-policy-summary'), policySummary());
       text($('scan-cutoff'), cutoffLabel(state.cutoffAt));
@@ -451,14 +487,18 @@
     text($('diagnostics-version'), `UI ${VERSION} · Engine ${observedEngineVersion || 'not connected'}`);
     $('review-checked-button').hidden = !['scanning', 'paused'].includes(state.phase);
     $('review-checked-button').disabled = !canReviewChecked();
+    text($('review-checked-button'), 'Review checked chats now');
+    $('refresh-review-button').hidden = !hasSavedReview(state);
+    $('refresh-review-button').disabled = !canRefreshReview();
+    text($('refresh-review-button'), state.phase === 'done' ? 'Review remaining checked chats' : 'Refresh checked review');
     $('continue-scan-button').hidden = !hasContinuation(state);
     $('continue-scan-button').disabled = !canContinue();
-    text($('continue-scan-button'), state.pendingCount > 0 ? 'Continue checking' : state.phase === 'done' ? 'Review remaining' : 'Refresh review');
+    text($('continue-scan-button'), 'Check more chats');
     text($('review-action-note'), ['scanning', 'paused'].includes(state.phase)
-      ? state.inventoryComplete ? 'You can review checked chats now. Unchecked chats will remain Pending.' : 'The chat inventory must finish loading before you can review checked chats.'
+      ? state.inventoryComplete ? 'Open a review now; you do not need to finish the remaining checks.' : 'The chat inventory must finish loading before you can review checked chats.'
       : state.phase === 'done' && !state.operationCompleted ? 'This operation did not finish. Its review cannot be renewed.'
-      : state.phase === 'ready' && counts.pending ? 'Pending chats have not been checked yet.'
-      : hasContinuation(state) ? 'Continue using the saved inventory and the rules shown above.' : '');
+      : hasContinuation(state) && waitingForScanCapacity(state) ? `More checks available after ${cutoffLabel(state.scanRetryAt)}. Already checked chats can still be reviewed.`
+      : hasSavedReview(state) ? 'Refreshing renews the checked review. Check more chats processes Pending chats.' : '');
     $('reason-summary').hidden = activeTab !== 'unverified' || !counts.unverified;
     if (activeTab === 'unverified' && counts.unverified) {
       const fragment = document.createDocumentFragment();
@@ -471,15 +511,25 @@
     }
     const errorMessage = connectionError || (limitedFailure ? requestLimitMessage(state) : actionError || (paused ? '' : state.error) || '');
     $('notice').hidden = !errorMessage;
-    text($('notice-title'), versionMismatch ? 'Refresh ChatGPT to finish updating' : connectionError ? 'Reconnect your ChatGPT tab' : limitedFailure ? 'Request limit reached' : 'Please review before continuing');
+    $('notice').classList.toggle('notice-budget', !connectionError && limitedFailure && state.errorCode === 'REQUEST_BUDGET');
+    text($('notice-title'), versionMismatch ? 'Refresh ChatGPT to finish updating' : connectionError ? 'Reconnect your ChatGPT tab' : limitedFailure ? state.errorCode === 'REQUEST_BUDGET' ? 'Project Keeper’s request budget reached' : 'ChatGPT limited requests' : 'Please review before continuing');
     text($('notice-message'), errorMessage);
     $('open-chatgpt').hidden = !connectionError;
     $('pause-panel').hidden = !paused;
+    $('pause-review-checked-button').hidden = !paused || !state.inventoryComplete;
+    $('pause-review-checked-button').disabled = !canReviewChecked();
     if (paused) {
-      text($('pause-message'), state.pause?.message || (state.pause?.code === 'REQUEST_BUDGET' ? 'The extension’s hourly request allowance has been reached. Your read-only scan is saved in memory.' : 'ChatGPT has limited requests. Your read-only scan is saved in memory.'));
+      const localBudget = state.pause?.code === 'REQUEST_BUDGET';
+      text($('pause-heading'), localBudget ? 'Project Keeper’s request budget reached' : 'ChatGPT limited requests');
+      text($('pause-message'), localBudget ? 'Project Keeper paused at its own hourly request allowance. This pause is not a ChatGPT 429 response. Your checked chats and remaining inventory are saved in memory.' : 'ChatGPT returned a request-limit response. Your checked chats and remaining inventory are saved in memory.');
+      text($('pause-review-checked-button'), `Review checked chats now${remainingEligible(state) ? ` (${number(remainingEligible(state))} eligible)` : ''}`);
+      text($('pause-review-note'), state.inventoryComplete ? 'You can open the checked review immediately. Pending chats stay for later; only network actions must wait.' : 'The chat inventory must finish loading before a checked review can open.');
       text($('pause-countdown'), remainingLabel(state.pause?.until));
-      text($('pause-until'), validDeadline(state.pause?.until) ? `Earliest manual resume: ${cutoffLabel(state.pause.until)}.` : 'A valid retry time is not available. The scan will remain paused.');
+      text($('pause-until'), validDeadline(state.pause?.until) ? `More network work can be tried after ${cutoffLabel(state.pause.until)}.` : 'A valid retry time is not available. Network work remains paused.');
+      text($('pause-manual-note'), localBudget ? 'The wait applies to network requests. Reviewing already checked chats is available now. Nothing resumes automatically.' : 'The wait does not confirm that ChatGPT’s restriction has cleared. Nothing resumes automatically.');
+      text($('pause-help'), localBudget ? 'The request allowance is shared across Project Keeper tabs. You can review checked chats now, stop the scan, or choose Resume checking after the wait to check more.' : 'If normal ChatGPT messaging is affected, stop or disable Project Keeper and refresh ChatGPT. Review checked chats remains a local action.');
     }
+    renderReviewGuidance();
     $('resume-button').disabled = !canResume();
     $('pause-stop-button').disabled = !connected || pending;
     $('progress-panel').hidden = !busy || paused;
@@ -493,14 +543,15 @@
     text($('progress-note'), state.phase === 'deleting' || state.phase === 'stopping'
       ? 'Keep your ChatGPT tab open. Stop prevents additional deletions; a request already sent may finish.'
       : 'Keep your ChatGPT tab open. Chats are being checked, with no deletions.');
-    text($('review-subtitle'), paused ? 'Checks are paused in memory. You can review checked chats once the inventory is complete, or resume checks after the wait.'
-      : limitedFailure ? 'Requests have stopped. Wait for the displayed limit and leave the extension stopped if ChatGPT is affected.'
+    text($('review-subtitle'), paused ? state.inventoryComplete ? 'You can review the checked chats now. Finishing all Pending checks is optional.' : 'Checks are paused in memory. The inventory must finish loading before a checked review can open.'
       : state.phase === 'scanning' ? 'Checking candidates with spaced requests. Pending chats have not been checked yet.'
       : state.phase === 'deleting' ? 'Your confirmed selection is being processed. See Activity for each result.'
       : state.phase === 'stopping' ? 'Stopping the current operation. A request already sent may finish.'
-      : state.phase === 'done' ? state.operationCompleted ? 'The deletion batch finished. Review Activity, then review remaining chats if available.' : 'The operation did not finish. Review Activity before taking another action.'
+      : state.phase === 'done' ? state.operationCompleted ? 'The deletion batch finished. Review remaining checked chats, or choose Check more chats for Pending items.' : 'The operation did not finish. Review Activity before taking another action.'
+      : state.phase === 'ready' && waitingForRequestLimit(state) ? 'Select checked chats and open a deletion review now. The final deletion request waits for the displayed deadline.'
+      : limitedFailure ? state.errorCode === 'REQUEST_BUDGET' ? 'Project Keeper’s own request allowance is paused. Local review remains available when a checked review is ready.' : 'ChatGPT limited requests. See the wait and guidance above.'
       : state.scanId && (!state.completedScan || !hasScanPolicy()) ? 'This review is incomplete or no longer current. Scan again before selecting chats.'
-      : state.pendingCount > 0 ? 'Checked chats are ready for review; pending chats still need checks. Nothing is selected automatically.'
+      : state.pendingCount > 0 ? 'Checked chats are ready for review. Pending chats do not need to be checked before you delete a checked batch.'
       : 'You choose what goes. No chats are selected automatically.');
 
     const visible = getVisible();
@@ -547,6 +598,38 @@
     validateConfirmation();
   }
 
+  function renderReviewGuidance() {
+    const available = hasSavedReview(state) && hasScanPolicy();
+    $('review-guidance').hidden = !available;
+    if (!available) return;
+    const eligible = remainingEligible(state);
+    const pendingCopy = state.pendingCount ? ` ${number(state.pendingCount)} chats remain Pending; they do not need to be checked before deleting already eligible chats.` : '';
+    let heading = 'Checked chats are ready';
+    let message = `Choose up to ${state.deletionBatchLimit} eligible chats, then review and confirm that batch.${pendingCopy}`;
+    if (state.phase === 'done') {
+      heading = eligible ? 'Review remaining checked chats' : 'Your deletion batch finished';
+      message = eligible ? `${number(eligible)} eligible chats remain from the saved checks. Review remaining checked chats renews those checks without checking Pending chats.${pendingCopy}`
+        : `There are no remaining eligible chats from the saved checks.${state.pendingCount ? ' Choose Check more chats to check the next part of your saved inventory.' : ' Review Activity for this batch’s results.'}`;
+    } else if (waitingForRequestLimit(state)) {
+      heading = 'Review checked chats while network requests wait';
+      message = `Select up to ${state.deletionBatchLimit} eligible chats and open the deletion review now. Final deletion and checked-review refresh wait for the request deadline.${pendingCopy}`;
+    } else if (!reviewIsCurrent(state)) {
+      heading = 'Refresh the checked review before deleting';
+      message = `You can still select chats and open a deletion review. Refresh checked review renews the saved review without checking Pending chats; select and confirm again after it finishes.${pendingCopy}`;
+    } else if (state.reviewReason === 'deletion-reserve') {
+      heading = 'A checked batch is ready for deletion';
+      message = `Scanning stopped early to preserve estimated request capacity for deletion. Select up to ${state.deletionBatchLimit} eligible chats now.${pendingCopy}${waitingForScanCapacity(state) ? ` Check more chats is available after ${cutoffLabel(state.scanRetryAt)}.` : ''}`;
+    } else if (state.reviewReason === 'request-budget') {
+      heading = 'Choose a new batch when you are ready';
+      message = `The previous request allowance paused the operation. Recorded results have been kept; nothing is queued for automatic deletion. Select and confirm a new batch.${pendingCopy}`;
+    }
+    text($('review-guidance-heading'), heading);
+    text($('review-guidance-message'), message);
+    text($('review-expiry-note'), state.phase !== 'ready' ? 'Review remaining checked chats opens a fresh review using the same saved rules.'
+      : reviewIsCurrent(state) ? `Checked review valid until ${cutoffLabel(state.reviewExpiresAt)}. Each deletion still rechecks the selected chats.`
+      : 'The checked review needs renewal before deletion. Refreshing does not check additional Pending chats.');
+  }
+
   function renderEmpty() {
     let title;
     let description;
@@ -557,8 +640,8 @@
       title = 'Your scan is paused.';
       description = 'The saved scan is waiting for your decision. It sends no ChatGPT requests while paused and never resumes automatically.';
     } else if (requestLimitCodes.has(state.errorCode)) {
-      title = 'Requests have stopped.';
-      description = 'See the request-limit message above. If normal ChatGPT messaging is affected, stop or disable Project Keeper and refresh ChatGPT.';
+      title = state.errorCode === 'REQUEST_BUDGET' ? 'Project Keeper’s requests are paused.' : 'ChatGPT limited requests.';
+      description = state.errorCode === 'REQUEST_BUDGET' ? 'See the extension’s request-budget wait above. A ready review still allows local selection; network work waits for the deadline.' : 'See the request-limit message above. If normal ChatGPT messaging is affected, stop or disable Project Keeper and refresh ChatGPT.';
     } else if (!state.scanId && !state.records.length) {
       title = 'A clearer history starts here.';
       description = 'Scan your chats to see what can be cleared and what will be kept.';
@@ -704,7 +787,16 @@
       && confirmationSnapshot.includeArchived === state.includeArchived && confirmationSnapshot.deletionBatchLimit === state.deletionBatchLimit
       && confirmationSnapshot.ids.length === selected.size
       && confirmationSnapshot.ids.every((id) => selected.has(id));
-    $('confirm-delete').disabled = isDemo || !canSelect() || selected.size > state.deletionBatchLimit || !unchanged || $('confirmation-input').value !== confirmationSnapshot?.phrase;
+    const waiting = waitingForRequestLimit(state);
+    const expired = !reviewIsCurrent(state);
+    $('confirmation-block-note').hidden = isDemo || (!waiting && !expired);
+    const waitUntil = validDeadline(state.retryAt) ? ` until ${cutoffLabel(state.retryAt)} (${remainingLabel(state.retryAt)} remaining)` : ' until a valid retry time is available';
+    text($('confirmation-network-note'), waiting
+      ? `${state.errorCode === 'REQUEST_BUDGET' ? 'Project Keeper’s own request budget pauses' : 'ChatGPT’s request limit pauses'} final deletion${waitUntil}. ${expired ? 'This review also needs a checked-only refresh before deletion. ' : ''}Nothing is queued; you must explicitly confirm after the wait.`
+      : expired ? 'This checked review has expired. Refresh it without checking Pending chats, then select and confirm a new batch.' : '');
+    $('dialog-refresh-review').hidden = isDemo || !expired || !hasSavedReview(state);
+    $('dialog-refresh-review').disabled = !canRefreshReview();
+    $('confirm-delete').disabled = isDemo || !canDelete() || selected.size > state.deletionBatchLimit || !unchanged || $('confirmation-input').value !== confirmationSnapshot?.phrase;
   }
 
   function exportReview() {
@@ -716,9 +808,10 @@
       includeArchived: state.includeArchived, minAgeDays: state.minAgeDays, cutoffAt: state.cutoffAt, historyNotice: state.historyNotice,
       keepPinned: state.keepPinned, keepProjects: state.keepProjects,
       pendingCount: state.pendingCount, inventoryComplete: state.inventoryComplete, deletionBatchLimit: state.deletionBatchLimit, operationCompleted: state.operationCompleted,
+      reviewReason: state.reviewReason, scanRetryAt: state.scanRetryAt, reviewExpiresAt: state.reviewExpiresAt,
       pause: state.pause ? { code: state.pause.code, until: state.pause.until, message: state.pause.message } : null,
       errorCode: state.errorCode, retryAt: state.retryAt,
-      requestControls: { minimumSpacingSeconds: 10, maxRequestsPerHour: 120, autoResume: false },
+      requestControls: { minimumSpacingSeconds: 10, maxRequestsPerHour: 120, newlyEligiblePerReview: 10, autoResume: false, autoDelete: false },
       policy: { pinnedChatsProtected: state.keepPinned, projectAndCustomGPTChatsProtected: state.keepProjects, ageBasis: 'last activity', cutoffComparison: 'strictly before' },
       note: 'Review metadata only. This file is not a backup of conversation contents and cannot restore deleted chats.',
       conversations: state.records.map((record) => ({
@@ -774,19 +867,25 @@
     const pendingRecords = ['Notes awaiting a check', 'An older draft to check', 'Another conversation to check'].map((title, index) => ({
       id: `sample-pending-${index}`, title, updatedAt: daysAgo(500), archived: false, pinned: false, classification: 'pending', reason: 'Waiting for verification.', result: null,
     }));
-    const records = [...ordinary, ...protectedRecords, ...unknown, ...pendingRecords];
+    let demoEligible = 0;
+    const records = [...ordinary, ...protectedRecords, ...unknown, ...pendingRecords].map((record) => {
+      if (record.classification !== 'eligible' || ++demoEligible <= 10) return record;
+      return { ...record, classification: 'pending', reason: 'Waiting for the next sample batch of checks.' };
+    });
     const eligibleCount = records.filter((record) => record.classification === 'eligible').length;
     const protectedCount = records.filter((record) => record.classification === 'protected').length;
+    const pendingCount = records.filter((record) => record.classification === 'pending').length;
     return {
       version: VERSION, phase: 'ready', scanId: `sample-review-${now}-${minAgeDays}-${includeArchived}`, account: { label: 'Example personal account', email: 'alex@example.com', id: 'sample-account' },
       progress: { current: records.length, total: records.length, message: 'Sample review complete.' }, records,
       events: [
         { time: new Date(now - 5000).toISOString(), kind: 'info', message: `Sample scan started with a ${minAgeDays}-day last-activity window. No account was accessed.` },
         { time: new Date(now - 2000).toISOString(), kind: 'info', message: `${protectedCount} sample chats excluded by the review’s rules.` },
-        { time: new Date(now - 1000).toISOString(), kind: 'warning', message: `${keepPinned ? 2 : 1} sample chats have unavailable required checks. Three more are still Pending.` },
+        { time: new Date(now - 1000).toISOString(), kind: 'warning', message: `${keepPinned ? 2 : 1} sample chats have unavailable required checks. ${pendingCount} more are still Pending.` },
         { time: new Date(now).toISOString(), kind: 'success', message: `Checked-chat review ready: ${eligibleCount} sample chats are available for selection.` },
-      ], error: null, errorCode: null, retryAt: null, pause: null, pendingCount: pendingRecords.length,
+      ], error: null, errorCode: null, retryAt: null, pause: null, pendingCount,
       inventoryComplete: true, deletionBatchLimit: 10, operationCompleted: false,
+      reviewReason: pendingCount ? 'batch-ready' : 'complete', scanRetryAt: null, reviewExpiresAt: now + 30 * 60 * 1000,
       includeArchived, minAgeDays, cutoffAt, keepPinned, keepProjects, completedScan: true,
     };
   }
@@ -816,15 +915,36 @@
   $('include-archived').addEventListener('change', render);
   $('keep-pinned').addEventListener('change', render);
   $('keep-projects').addEventListener('change', render);
-  $('review-checked-button').addEventListener('click', () => {
+  function reviewChecked() {
     if (canReviewChecked()) command('REVIEW_CHECKED', { scanId: state.scanId });
+  }
+  $('review-checked-button').addEventListener('click', reviewChecked);
+  $('pause-review-checked-button').addEventListener('click', reviewChecked);
+  function refreshCheckedReview() {
+    if (!canRefreshReview()) return;
+    selected.clear();
+    if (isDemo) {
+      applyState({ ...state, phase: 'ready', completedScan: true, operationCompleted: false,
+        scanId: `sample-review-refreshed-${Date.now()}`, reviewReason: 'refreshed', reviewExpiresAt: Date.now() + 30 * 60 * 1000 });
+      return;
+    }
+    command('REFRESH_REVIEW', { scanId: state.scanId });
+  }
+  $('refresh-review-button').addEventListener('click', refreshCheckedReview);
+  $('dialog-refresh-review').addEventListener('click', () => {
+    if (!canRefreshReview()) return;
+    $('delete-dialog').close();
+    refreshCheckedReview();
   });
   $('continue-scan-button').addEventListener('click', () => {
     if (!canContinue()) return;
     selected.clear();
     if (isDemo) {
-      const records = state.records.map((record) => record.classification === 'pending' ? { ...record, classification: 'eligible', reason: 'Sample required checks completed successfully.' } : record);
-      applyState({ ...state, records, pendingCount: 0, phase: 'ready', operationCompleted: false, scanId: `sample-review-continued-${Date.now()}` });
+      let newlyEligible = 0;
+      const records = state.records.map((record) => record.classification === 'pending' && newlyEligible++ < 10 ? { ...record, classification: 'eligible', reason: 'Sample required checks completed successfully.' } : record);
+      const pendingCount = records.filter((record) => record.classification === 'pending').length;
+      applyState({ ...state, records, pendingCount, phase: 'ready', operationCompleted: false, scanId: `sample-review-continued-${Date.now()}`,
+        reviewReason: pendingCount ? 'batch-ready' : 'complete', scanRetryAt: null, reviewExpiresAt: Date.now() + 30 * 60 * 1000 });
       return;
     }
     command('CONTINUE_SCAN', { scanId: state.scanId });

@@ -50,6 +50,65 @@ describe('persistent shared request budget', () => {
     assert.equal((await f.gate.reserve()).remaining, POLICY.maxRequests - 2);
   });
 
+  test('the next rolling-window slot follows the earliest counted request without reserving or writing', async () => {
+    const f = fixture();
+    assert.equal((await f.gate.status()).nextWindowSlotAt, 0);
+    await f.gate.reserve();
+    f.setTime(NOW + POLICY.minIntervalMs);
+    await f.gate.reserve();
+    const writes = f.writes;
+    const status = await f.gate.status();
+    assert.equal(status.nextWindowSlotAt, NOW + POLICY.windowMs);
+    assert.equal(status.used, 2);
+    assert.equal(f.writes, writes);
+    f.setTime(NOW + POLICY.windowMs);
+    const restarted = await f.restart().status();
+    assert.equal(restarted.used, 1);
+    assert.equal(restarted.nextWindowSlotAt, NOW + POLICY.minIntervalMs + POLICY.windowMs);
+    assert.equal(f.writes, writes);
+    f.setTime(NOW + POLICY.minIntervalMs + POLICY.windowMs);
+    assert.equal((await f.gate.status()).nextWindowSlotAt, 0);
+  });
+
+  test('capacity forecasts wait for enough rolling slots and remain read-only', async () => {
+    const f = fixture();
+    for (let index = 0; index < POLICY.maxRequests - 2; index++) {
+      f.setTime(NOW + index * POLICY.minIntervalMs);
+      await f.gate.reserve();
+    }
+    f.setTime(NOW + (POLICY.maxRequests - 2) * POLICY.minIntervalMs);
+    const writes = f.writes;
+    const before = f.stored;
+    const forecast = await f.gate.status(5);
+    const enoughAt = NOW + 2 * POLICY.minIntervalMs + POLICY.windowMs;
+    assert.equal(forecast.remaining, 2);
+    assert.equal(forecast.allowed, true, 'forecasting more capacity must not deny an otherwise permitted individual request');
+    assert.equal(forecast.capacityRetryAt, enoughAt);
+    assert.ok(forecast.capacityRetryAt > forecast.nextWindowSlotAt);
+    assert.equal(f.writes, writes);
+    assert.deepEqual(f.stored, before);
+    f.setTime(enoughAt - 1);
+    const justBefore = await f.restart().status(5);
+    assert.equal(justBefore.remaining, 4);
+    assert.equal(justBefore.capacityRetryAt, enoughAt);
+    f.setTime(enoughAt);
+    const ready = await f.restart().status(5);
+    assert.equal(ready.remaining, 5);
+    assert.equal(ready.capacityRetryAt, 0);
+    assert.equal(f.writes, writes);
+  });
+
+  test('capacity forecasts preserve pacing and reject impossible or malformed minimums', async () => {
+    const f = fixture();
+    await f.gate.reserve();
+    const writes = f.writes;
+    assert.equal((await f.gate.status(5)).capacityRetryAt, NOW + POLICY.minIntervalMs);
+    for (const minimum of [-1, 121, 1.5, '5', null, NaN]) {
+      await assert.rejects(async () => f.gate.status(minimum), TrafficLimitError);
+    }
+    assert.equal(f.writes, writes);
+  });
+
   test('an exhausted budget pauses until the full occupied request window clears', async () => {
     const f = fixture();
     for (let index = 0; index < POLICY.maxRequests; index++) {
@@ -61,6 +120,9 @@ describe('persistent shared request budget', () => {
     const status = await f.gate.status();
     assert.equal(status.reason, 'budget');
     assert.equal(status.retryAt, budgetEnd);
+    assert.equal(status.nextWindowSlotAt, NOW + POLICY.windowMs);
+    assert.ok(status.nextWindowSlotAt < status.retryAt, 'an early window slot must not shorten the full-budget pause');
+    assert.equal((await f.gate.status(5)).capacityRetryAt, budgetEnd);
     assert.equal(f.writes, writesBeforeStatus);
     f.setTime(NOW + POLICY.maxRequests * POLICY.minIntervalMs);
     const blocked = await f.gate.reserve();
@@ -92,11 +154,14 @@ describe('persistent shared request budget', () => {
     assert.equal(early.allowed, false);
     assert.equal(early.reason, 'budget');
     assert.equal(early.retryAt, blocked.retryAt);
+    assert.equal(early.nextWindowSlotAt, NOW + POLICY.minIntervalMs + POLICY.windowMs);
+    assert.equal((await restarted.status(1)).capacityRetryAt, blocked.retryAt);
     assert.equal(early.cooldownUntil, 0);
     await restarted.recordRateLimit(NOW + 3 * POLICY.windowMs);
     const serverBlock = await restarted.status();
     assert.equal(serverBlock.reason, 'cooldown');
     assert.equal(serverBlock.retryAt, NOW + 3 * POLICY.windowMs);
+    assert.equal((await restarted.status(120)).capacityRetryAt, serverBlock.retryAt);
     assert.equal(f.stored.budgetUntil, blocked.retryAt);
   });
 
@@ -210,9 +275,11 @@ describe('content-side traffic client does not bypass the persistent guard', () 
       return { ok: true, state: { allowed: false, reason: 'cooldown', retryAt: NOW + 3600000 } };
     } } });
     await client.status();
+    await client.status(37);
     await client.recordRateLimit(NOW + 3600000);
     assert.deepEqual(messages, [
-      { channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE' },
+      { channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE', minimumRemaining: 0 },
+      { channel: 'project-keeper-traffic', action: 'GET_TRAFFIC_STATE', minimumRemaining: 37 },
       { channel: 'project-keeper-traffic', action: 'RATE_LIMIT', retryAt: NOW + 3600000 }
     ]);
   });

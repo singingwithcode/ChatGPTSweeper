@@ -18,7 +18,7 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   switch(message.action) {
     case 'RESERVE_REQUEST': job=traffic.reserve(); break;
     case 'RATE_LIMIT': job=traffic.recordRateLimit(message.retryAt); break;
-    case 'GET_TRAFFIC_STATE': job=traffic.status(); break;
+    case 'GET_TRAFFIC_STATE': job=traffic.status(message.minimumRemaining); break;
     default: return;
   }
   job.then(state=>sendResponse({ok:true,state}),()=>sendResponse({ok:false,error:'Request-limit storage is unavailable. No request can proceed.'}));
