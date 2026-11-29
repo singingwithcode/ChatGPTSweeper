@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 — November 28, 2026
+
+- Open a ready review after ten additional eligible chats instead of requiring every candidate detail check to finish. Explicit continuations retain the complete queue and can reach every candidate.
+- Check remaining request allowance before further details and preserve estimated capacity for fresh Project checks and deletion. Count the observed Project inventory requests to estimate that headroom.
+- Forecast enough returning request slots for useful continuation and check capacity before refreshing scan identity, so a stale estimate does not consume a lone newly available slot.
+- Add Refresh checked review / Review remaining checked chats as identity-only actions, separate from checking more Pending chats.
+- Keep local selection and confirmation review available during a request wait. Actual deletion submission still requires an unexpired review and an ended wait.
+- Show early review prominently in the pause panel and distinguish Project Keeper's own allowance from an actual ChatGPT request limit.
+- Preserve checked rows and confirmed outcomes after a local budget denial before mutation submission. Discard the old approval and require a new explicit confirmation; submitted or uncertain mutations are never automatically retried.
+- Keep the shared request cap, spacing, stored deadlines, defaults, classification rules, and fresh deletion checks. Add budget-accounting integration and UI workflow regressions using synthetic data only.
+
 ## 1.3.0 — November 28, 2026
 
 - Remove the ten-candidate review cap. Process the entire candidate queue under the existing request guard, and distinguish Pending checks from metadata errors.

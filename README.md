@@ -2,7 +2,7 @@
 
 Review chats against the rules you choose, then delete only explicitly selected matches. Pinned chats and chats in Projects or custom GPTs are excluded by default.
 
-**Version 1.3.0 fixes the incomplete-review queue.** Earlier versions grouped unchecked chats with verification errors, and v1.2.0 stopped checking candidates after ten. This version checks all candidates, shows unfinished work as **Pending**, and can continue the existing queue without restarting the inventory.
+**Version 1.4.0 makes checked chats usable before every candidate has been checked.** After loading the complete inventory, the scanner opens a review when ten additional chats qualify, or sooner when it needs to preserve request allowance for deletion. Remaining candidates stay **Pending**. You can delete a reviewed batch, review other already checked chats, or explicitly check more candidates without restarting the inventory.
 
 ## Your rules
 
@@ -41,7 +41,7 @@ If normal ChatGPT messaging is restricted, first stop Project Keeper, disable it
 3. Copy the **contents** of its `chatgpt-project-keeper` folder into the folder you originally loaded, replacing the old files. Avoid an extra nested folder.
 4. Open `chrome://extensions`, find Project Keeper, and click its circular-arrow **Reload** button. Enable Developer mode if needed.
 5. **Refresh the original ChatGPT tab**, then reopen Project Keeper from the extension icon on that tab.
-6. Verify **v1.3.0**. The review page and injected controller must both be current.
+6. Verify **v1.4.0**. The review page and injected controller must both be current.
 
 Updating in place preserves the saved request budget and cooldown. Merely refreshing ChatGPT does not install new files. This unpacked extension does not update through the Chrome Web Store.
 
@@ -61,16 +61,16 @@ There are no npm dependencies, API keys, subscriptions, build steps, or external
 
 1. Choose the keep rules, age, and archived scope.
 2. Click **Scan chats**. It reads the complete available Project and history inventories, then checks possible candidates individually. Scanning never deletes chats.
-3. Let the scan finish, or use **Review checked chats** after inventory collection finishes. This stops the current read and opens a review of verified results. Unfinished candidates remain Pending.
+3. The extension opens a ready review after finding **ten additional eligible chats**, reaching the end of the queue, or stopping to preserve deletion allowance. You can also choose **Review checked chats now** after inventory collection finishes. You do not need every individual check to finish before deleting checked chats.
 4. Select up to **10 eligible chats per deletion batch**. This deletion-batch limit does not cap the number of eligible results or the number of candidates the scan can check.
 5. Click **Review deletion**, inspect the account, frozen rules and cutoff, and type the exact phrase such as `DELETE 3`.
-6. After a successful batch, choose **Review remaining** (or **Continue checking** if Pending chats remain) to create a fresh review from the remaining inventory. Every subsequent deletion batch still requires its own confirmation and fresh checks.
-7. Use **Continue checking** when Pending chats remain. It advances the saved queue without replaying the full history/Project inventory or rechecking the same completed candidates.
-8. A completed review can be renewed with **Refresh review**. It checks identity and creates a new review identifier. Fresh Project and per-chat checks still occur before deletion.
+6. After a successful batch, use **Review remaining checked chats** if other eligible chats are already checked. This refreshes identity and the review without checking Pending chats. Each batch requires a new selection, confirmation, and fresh deletion checks.
+7. Use **Check more chats** when you want to verify more Pending candidates. Each explicit continuation can add up to ten newly eligible chats. It keeps the saved queue and does not replay completed detail checks or the original inventory. This is a review checkpoint, not a permanent ten-candidate cap.
+8. If a review is more than 30 minutes old, use **Refresh checked review**. This makes one identity request and creates a new review identifier; it does not check Pending chats or repeat the inventory. Select and confirm again after the refresh.
 
-Each new or continued review gets a new identifier and clears the previous selection/confirmation. The age cutoff and keep rules stay fixed for that inventory. A failed or canceled deletion cannot renew its approval; a fresh scan is required. No submitted or uncertain deletion is retried automatically.
+Each new or refreshed review gets a new identifier and clears the previous selection/confirmation. The age cutoff and keep rules stay fixed for that inventory. A canceled, failed, or uncertain deletion requires a fresh scan. One specific recoverable interruption is a local request-budget denial before a deletion is submitted: checked rows and confirmed results are retained, the old confirmation is discarded, and you can make a new selection after the wait. No deletion is queued or retried automatically.
 
-Use **Stop** to abandon work. Use **Review checked chats** when you want to retain a usable review and continue later in the same open tab.
+Use **Stop** to abandon work. Use **Review checked chats now** when you want to retain a usable review and continue later in the same open tab. A waiting period does not disable local selection or opening the deletion summary after a ready review exists; the final deletion submission still requires available requests and a current review.
 
 Keep the original ChatGPT tab and review page open to retain the queue. Closing or refreshing the original tab discards the in-memory inventory and scan progress. Closing the review sends a best-effort cancellation. Request-limit timestamps remain saved.
 
@@ -84,17 +84,23 @@ Before each selected deletion, current details are fetched and the same frozen a
 
 ## Request pacing and cooldowns
 
-Every request passes through a shared extension request guard: session, account, history, Projects, individual details, and deletion requests. Requests are paced by at least ten seconds between permissions, with at most 120 requests in a rolling hour across the installation. Large histories can therefore take a long time.
+Every request passes through a shared extension request guard: session, account, history, Projects, individual details, and deletion requests. Requests are paced by at least ten seconds between permissions, with at most 120 requests in a rolling hour across the installation. These numbers are Project Keeper's own precautions, not a published ChatGPT quota. A request is not the same as a chat: verifying and deleting one chat uses several requests.
+
+Before another detail check, the extension checks its remaining allowance locally. It estimates the requests needed for a deletion batch from the observed Project inventory size, one initial identity check, three requests per selected chat, and a review-refresh allowance. If checking more would consume that headroom, it opens a review of the checked chats instead. A larger fresh Project inventory can still use more requests than estimated; the shared request guard remains authoritative.
+
+When more checking needs to wait, the extension forecasts when enough request slots return and checks the allowance locally before continuing. It does not spend a newly available request on identity just to discover that no useful checking can follow. Deletions or activity in another extension tab can change the forecast; checking that forecast itself sends no ChatGPT request.
 
 Request timestamps, budget deadlines, and cooldowns are persisted across tabs and reloads. A canceled request can still consume a reservation. Once the hourly budget is exhausted, the local pause lasts until the entire occupied request window clears.
 
 An HTTP 429 records at least a one-hour cooldown, or longer if the server's valid `Retry-After` header requires it. These are local precautions, not published OpenAI allowances or a promised account reset time.
 
-A read-only scan pauses at its current request. The countdown sends no ChatGPT requests, and elapsed time alone does not restart work. Choose **Resume scan** only after the deadline and once ordinary ChatGPT use works normally. If inventory collection is complete, **Review checked chats** can preserve the already checked results; the saved cooldown still blocks further requests.
+A **Project Keeper request allowance** pause means the extension's own budget was exhausted. It does not establish that ChatGPT returned a limit. A **ChatGPT request limit** means an HTTP 429 or a saved server-limit cooldown. The interface labels these separately. The countdown sends no ChatGPT requests, and elapsed time alone never restarts work.
+
+If inventory collection is complete, choose **Review checked chats now** to open the checked results during either wait. You can select chats locally, but deletion submission and other website requests wait for the displayed deadline. After a long wait, use **Refresh checked review** if the review expired. Use **Resume checking** or **Check more chats** only when you want more candidates checked; those actions are not required to delete already checked chats. If inventory is incomplete, it must finish before any review becomes selectable.
 
 Long pauses can outlast authentication. An expired session, changed account, or incompatible response stops work instead of bypassing verification.
 
-A rate or budget limit during deletion stops the batch and invalidates approval. Submitted mutations are not retried. Follow any reset guidance shown by ChatGPT itself. If messaging remains restricted with the extension disabled, contact [OpenAI Support](https://help.openai.com/en/articles/6614161-how-can-i-contact-support).
+A rate or budget limit during deletion stops the batch and invalidates approval. A local budget denial before submission preserves a review for a fresh selection and confirmation after the wait. A real server limit, failed request, or uncertain submitted mutation is not resumed. If ChatGPT itself reports a restriction, follow its guidance. If messaging remains restricted with the extension disabled, contact [OpenAI Support](https://help.openai.com/en/articles/6614161-how-can-i-contact-support).
 
 The extension depends on undocumented website endpoints. Slower pacing reduces traffic but cannot guarantee ChatGPT accepts automated requests or that an existing restriction clears. Official guidance discusses automated or unusual traffic and activity-related restrictions:
 - [ChatGPT error troubleshooting](https://help.openai.com/en/articles/7996703-troubleshooting-chatgpt-error-messages)
@@ -133,18 +139,21 @@ The existing signed-in session is used locally. Credentials remain in isolated c
 
 | Problem | Action |
 | --- | --- |
-| Old “Skipped for your review” or ten-candidate cap | Update the files, reload the extension, refresh ChatGPT, and verify v1.3.0. |
-| Many Pending chats | Checks have not completed. Let scanning continue, Resume after a cooldown, or Continue checking from a ready checkpoint. |
+| Eligible chats but everything is disabled in an older version | v1.4.0 opens batch reviews automatically, separates local selection from network waits, and keeps a separate refresh action for already checked chats. |
+| Many Pending chats | They can stay Pending while you delete checked eligible chats. Choose Check more chats only when you want more candidates verified. |
+| Countdown says Project Keeper's allowance | This is the extension's local budget. Open Review checked chats now; select locally, then wait before sending deletions. Refresh checked review after a long wait if requested. |
+| Checking stopped to preserve deletion allowance | Checked eligible chats can be deleted now if no separate request wait applies. More checking would spend the requests saved for deletion. |
+| Review expired | Choose Refresh checked review. It refreshes identity without checking the Pending queue or repeating the inventory. |
 | Many Couldn't check chats | Read the specific row reasons and use Copy diagnostics from the existing review. A new full scan may simply repeat an unsupported response. |
 | Excluded as recent | The selected rule uses last activity, not creation date. |
 | Pinned chat eligible | Check whether Keep pinned chats was unchecked in the frozen review policy. The checkbox for the next scan does not change an existing review. |
 | Project or GPT chat eligible | Check the frozen Keep chats in Projects / custom GPTs choice. |
-| Can't select more than ten | Ten is the limit per confirmed deletion batch, not per scan. Review remaining after a successful batch. |
+| Can't select more than ten | Ten is the limit per confirmed deletion batch. Use Review remaining checked chats after a successful batch, or Check more chats if you need more candidates. |
 | Another operation is running | Finish or stop Project Keeper in the other ChatGPT tab. |
 | Account/workspace mismatch | Open the intended workspace, refresh ChatGPT, and start a new scan. |
 | Authentication expired during a long pause | Start a fresh scan after signing in; the old queue cannot bypass identity verification. |
 | Deletion outcome uncertain | No retry is made. Inspect ChatGPT after the restriction clears and use a fresh scan. |
-| Request limiting or messaging restriction | Stop, disable the extension, refresh/close the original ChatGPT tab, and follow ChatGPT's own instructions. |
+| ChatGPT reports a messaging restriction | Stop, disable the extension, refresh/close the original ChatGPT tab, and follow ChatGPT's own instructions. This is distinct from the extension's own allowance. |
 | Chrome cannot find the manifest | Extract the ZIP and select the folder directly containing manifest.json. |
 
 ## Source, preview, and tests
@@ -190,4 +199,4 @@ Firsthand third-party implementation evidence used for undocumented endpoint sha
 - [ChatGPT History Manager](https://github.com/aykutkardas/ChatGPT-History-Manager)
 - [Conversation-schema analysis](https://github.com/eamonma/chatgpt-etl/blob/main/spec.md)
 
-Version 1.3.0 · Updated November 28, 2026.
+Version 1.4.0 · Updated November 28, 2026.

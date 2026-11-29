@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { ChatGPTApi, ApiError } = require('../lib/api.js');
 const { SafetyError } = require('../lib/safety.js');
 const { KeeperEngine } = require('../lib/engine.js');
+const { TrafficGate, createChromeTrafficClient, POLICY } = require('../lib/traffic.js');
 
 const A = '00000000-0000-4000-8000-000000000001';
 const B = '00000000-0000-4000-8000-000000000002';
@@ -32,7 +33,7 @@ async function setup(handler = () => { throw new Error('Unexpected mock request'
         if (signal?.aborted) throw Object.assign(new Error('Canceled'), { name: 'AbortError' });
       },
       recordRateLimit: async retryAt => { recordedLimits.push(retryAt); return { retryAt }; },
-      status: async () => ({ allowed: true, reason: null, remaining: 120, retryAt: null })
+      status: async () => ({ allowed: true, reason: null, remaining: 120, retryAt: 0, nextWindowSlotAt: 0, capacityRetryAt: 0 })
     },
     ...(options.now ? { now: options.now } : {}),
     getCookie: () => cookie,
@@ -324,6 +325,74 @@ describe('mutation failures cannot silently retry or report success', () => {
   });
 });
 
+describe('request capacity and measured Project inventory cost', () => {
+  test('capacity inspection returns shared guard data without a reservation or website request', async () => {
+    const f = await setup();
+    const inspections = [];
+    const status = { allowed: false, reason: 'paced', remaining: 80, retryAt: FIXED_NOW + 10000, nextWindowSlotAt: FIXED_NOW + POLICY.windowMs, capacityRetryAt: FIXED_NOW + 10000 };
+    f.api.traffic.status = async minimum => { inspections.push(minimum); return status; };
+    assert.deepEqual(await f.api.requestCapacity(), { ...status, projectRequests: null });
+    assert.deepEqual(await f.api.requestCapacity(37), { ...status, projectRequests: null });
+    assert.deepEqual(inspections, [0, 37]);
+    assert.equal(f.trafficCalls.length, 0);
+    assert.equal(f.calls.length, 0);
+  });
+
+  test('missing or malformed capacity cannot imply a fresh request allowance', async () => {
+    const f = await setup();
+    const valid = { allowed: true, reason: null, remaining: 120, retryAt: 0, nextWindowSlotAt: 0, capacityRetryAt: 0 };
+    for (const status of [undefined, {}, { ...valid, allowed: 'yes' }, { ...valid, remaining: -1 },
+      { ...valid, remaining: 121 }, { ...valid, remaining: 1.5 }, { ...valid, remaining: '120' },
+      { ...valid, retryAt: null }, { ...valid, nextWindowSlotAt: undefined }, { ...valid, nextWindowSlotAt: NaN },
+      { ...valid, capacityRetryAt: undefined }, { ...valid, capacityRetryAt: -1 }, { ...valid, capacityRetryAt: '0' }]) {
+      f.api.traffic.status = async () => status;
+      await assert.rejects(f.api.requestCapacity(), error => error.code === 'TRAFFIC_GUARD');
+    }
+    delete f.api.traffic.status;
+    await assert.rejects(f.api.requestCapacity(), error => error.code === 'TRAFFIC_GUARD');
+    assert.equal(f.trafficCalls.length, 0);
+    assert.equal(f.calls.length, 0);
+  });
+
+  test('invalid forecast minimums are rejected without a guard query or website request', async () => {
+    const f = await setup();
+    let inspections = 0;
+    f.api.traffic.status = async () => { inspections++; return { allowed: true, reason: null, remaining: 120, retryAt: 0, nextWindowSlotAt: 0, capacityRetryAt: 0 }; };
+    for (const minimum of [-1, 121, 1.5, '5', null, NaN]) {
+      await assert.rejects(f.api.requestCapacity(minimum), error => error.code === 'TRAFFIC_GUARD');
+    }
+    assert.equal(inspections, 0);
+    assert.equal(f.trafficCalls.length, 0);
+    assert.equal(f.calls.length, 0);
+  });
+
+  test('Project cost includes every sidebar and conversation page and resets on a new connection', async () => {
+    const project = { gizmo: { gizmo: { id: 'g-p-counted', display: { name: 'Example Project' } } } };
+    const f = await setup(({ url }) => {
+      if (url.pathname.endsWith('/sidebar')) return json(url.searchParams.has('cursor')
+        ? { items: [], cursor: null } : { items: [project], cursor: 'sidebar-next' });
+      if (url.pathname.endsWith('/g-p-counted/conversations')) return json(url.searchParams.get('cursor') === '0'
+        ? { items: [row(A)], cursor: 'conversations-next' } : { items: [row(B)], cursor: null });
+      assert.fail(`Unexpected mock route: ${url.pathname}`);
+    });
+    assert.equal((await f.api.requestCapacity()).projectRequests, null);
+    const projects = await f.api.listProjectConversations();
+    assert.deepEqual([...projects.ids], [A, B]);
+    assert.equal(f.calls.length, 4);
+    assert.equal(f.trafficCalls.length, 4);
+    assert.equal((await f.api.requestCapacity()).projectRequests, 4);
+    await f.api.connect();
+    assert.equal((await f.api.requestCapacity()).projectRequests, null);
+  });
+
+  test('an incomplete first Project inventory never establishes a deletion reserve estimate', async () => {
+    const f = await setup(() => json({ items: [], cursor: 'repeated' }));
+    await assert.rejects(f.api.listProjectConversations(), error => error.code === 'INCOMPLETE');
+    assert.equal((await f.api.requestCapacity()).projectRequests, null);
+    assert.equal(f.calls.some(call => call.options.method === 'PATCH'), false);
+  });
+});
+
 describe('every website request passes the shared traffic guard', () => {
   test('identity reads, metadata reads and individual mutations are all guarded', async () => {
     const f = await setup(({ options }) => json(options.method === 'PATCH' ? { success: true } : row(A)));
@@ -555,5 +624,159 @@ describe('rate limiting pauses reads and never automatically retries a deletion'
     const api = new ChatGPTApi({ getOrigin: () => 'https://chatgpt.com', getCookie: () => '', fetchImpl: async () => { fetches++; return json({}); } });
     await assert.rejects(api.connect(), error => error.code === 'TRAFFIC_GUARD');
     assert.equal(fetches, 0);
+  });
+});
+
+describe('batch review with the real shared request gate and a mocked website', () => {
+  async function workflow({ priorRequests = 0 } = {}) {
+    let now = FIXED_NOW;
+    let saved;
+    let sequence = 0;
+    const calls = [];
+    const gate = new TrafficGate({
+      read: async () => saved === undefined ? undefined : structuredClone(saved),
+      write: async value => { saved = structuredClone(value); },
+      now: () => now
+    });
+    for (let index = 0; index < priorRequests; index++) {
+      assert.equal((await gate.reserve()).allowed, true);
+      now += POLICY.minIntervalMs;
+    }
+    const delay = async (ms, signal) => {
+      if (signal?.aborted) throw Object.assign(new Error('Canceled'), { name: 'AbortError' });
+      now += ms;
+    };
+    const traffic = createChromeTrafficClient({ runtime: { sendMessage: async message => {
+      assert.equal(message.channel, 'project-keeper-traffic');
+      let state;
+      if (message.action === 'RESERVE_REQUEST') state = await gate.reserve();
+      else if (message.action === 'GET_TRAFFIC_STATE') state = await gate.status(message.minimumRemaining);
+      else if (message.action === 'RATE_LIMIT') state = await gate.recordRateLimit(message.retryAt);
+      else assert.fail('Unexpected traffic message');
+      return { ok: true, state };
+    } } }, { now: () => now, delay });
+    const rows = Array.from({ length: 157 }, (_, index) => row(`00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`));
+    const pinnedId = rows.at(-2).id;
+    const projectId = rows.at(-1).id;
+    rows.at(-2).is_starred = true;
+    const byId = new Map(rows.map(record => [record.id, record]));
+    const api = new ChatGPTApi({
+      traffic, now: () => now, delay, getCookie: () => '_account=personal', getOrigin: () => 'https://chatgpt.com',
+      fetchImpl: async (input, options) => {
+        const url = new URL(input);
+        assert.equal(url.origin, 'https://chatgpt.com');
+        assert.equal(options.signal.aborted, false);
+        assert.equal(saved.requests.at(-1), now, 'every mocked website request must have a current recorded reservation');
+        if (calls.length) assert.ok(now - calls.at(-1).time >= POLICY.minIntervalMs, 'website attempts remain globally paced');
+        calls.push({ url, options, time: now });
+        if (url.pathname === '/api/auth/session') return json({ accessToken: 'mock-session-token', user: { id: 'test-user', email: 'test@example.invalid' } });
+        if (url.pathname === '/backend-api/accounts/check/v4-2023-04-27') return json({ accounts: { personal: { account: { account_id: 'account-personal', structure: 'personal', is_deactivated: false } } } });
+        if (url.pathname === '/backend-api/gizmos/snorlax/sidebar') return json({ items: [{ gizmo: { gizmo: { id: 'g-p-synthetic', display: { name: 'Synthetic Project' } } } }], cursor: null });
+        if (url.pathname === '/backend-api/gizmos/g-p-synthetic/conversations') return json({ items: [byId.get(projectId)], cursor: null });
+        if (url.pathname === '/backend-api/conversations') {
+          const offset = Number(url.searchParams.get('offset'));
+          return json({ items: rows.slice(offset, offset + 100), offset, total: rows.length });
+        }
+        const match = /^\/backend-api\/conversation\/([0-9a-f-]+)$/.exec(url.pathname);
+        assert.ok(match && byId.has(match[1]), 'all website responses must come from an explicit synthetic fixture');
+        if (options.method === 'PATCH') {
+          assert.notEqual(match[1], pinnedId);
+          assert.notEqual(match[1], projectId);
+          assert.deepEqual(JSON.parse(options.body), { is_visible: false });
+          return json({ success: true });
+        }
+        return json(byId.get(match[1]));
+      }
+    });
+    const engine = new KeeperEngine({ api, now: () => now, delay, randomId: () => `budget-review-${++sequence}`, withLock: async callback => callback() });
+    return { api, engine, gate, calls, rows, pinnedId, projectId, now: () => now, setTime: value => { now = value; },
+      eligible: () => engine.state.records.filter(record => record.classification === 'eligible' && !record.result),
+      patches: () => calls.filter(call => call.options.method === 'PATCH'),
+      detailReads: () => calls.filter(call => call.options.method === 'GET' && /^\/backend-api\/conversation\//.test(call.url.pathname)) };
+  }
+
+  test('a large inventory reaches a partial review and completes ten confirmed deletions under the same hourly budget', { timeout: 3000 }, async t => {
+    const f = await workflow();
+    t.after(() => f.engine.cancel());
+    f.engine.startScan();
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'ready', f.engine.state.error);
+    assert.equal(f.engine.state.reviewReason, 'batch-ready');
+    assert.equal(f.engine.state.inventoryComplete, true);
+    assert.equal(f.engine.state.pendingCount, 145);
+    assert.equal(f.eligible().length, 10);
+    assert.equal(f.detailReads().length, 10);
+    assert.equal(f.patches().length, 0);
+    assert.equal((await f.api.requestCapacity()).projectRequests, 2);
+    assert.equal(f.engine.state.records.find(record => record.id === f.pinnedId).classification, 'protected');
+    assert.equal(f.engine.state.records.find(record => record.id === f.projectId).classification, 'protected');
+    const ids = f.eligible().map(record => record.id);
+    const scanId = f.engine.state.scanId;
+    const beforeDelete = f.calls.length;
+    assert.ok((await f.gate.status()).remaining >= 1 + 2 + 3 * ids.length);
+    f.engine.startDelete({ ids, scanId, confirmation: 'DELETE 10' });
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'done', f.engine.state.error);
+    assert.equal(f.engine.state.operationCompleted, true);
+    assert.deepEqual(f.patches().map(call => call.url.pathname.split('/').at(-1)), ids);
+    assert.equal(f.calls.length - beforeDelete, 1 + 2 + 3 * ids.length);
+    assert.equal(f.engine.state.pendingCount, 145);
+    assert.equal(f.engine.state.records.filter(record => record.result === 'deleted').length, 10);
+    const status = await f.gate.status();
+    assert.equal(status.used, f.calls.length);
+    assert.ok(status.used < POLICY.maxRequests);
+    assert.notEqual(status.reason, 'budget');
+    assert.equal(status.cooldownUntil, 0);
+  });
+
+  test('a partly spent shared allowance checkpoints before consuming the slots needed to delete its checked matches', { timeout: 3000 }, async t => {
+    const priorRequests = 80;
+    const f = await workflow({ priorRequests });
+    t.after(() => f.engine.cancel());
+    f.engine.startScan();
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'ready', f.engine.state.error);
+    assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
+    assert.equal(f.engine.state.errorCode, null);
+    assert.ok(f.engine.state.scanRetryAt > f.now());
+    const ids = f.eligible().map(record => record.id);
+    assert.ok(ids.length > 0 && ids.length < 10);
+    assert.ok(f.engine.state.pendingCount > 0);
+    assert.equal(f.detailReads().length, ids.length);
+    assert.equal(f.patches().length, 0);
+    const status = await f.gate.status();
+    assert.notEqual(status.reason, 'budget');
+    assert.ok(status.remaining >= 1 + 2 + 3 * ids.length);
+    f.engine.startDelete({ ids, scanId: f.engine.state.scanId, confirmation: `DELETE ${ids.length}` });
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'done', f.engine.state.error);
+    assert.equal(f.engine.state.operationCompleted, true);
+    assert.deepEqual(f.patches().map(call => call.url.pathname.split('/').at(-1)), ids);
+    const final = await f.gate.status();
+    assert.equal(final.used, priorRequests + f.calls.length);
+    assert.ok(final.used <= POLICY.maxRequests);
+    assert.equal(final.cooldownUntil, 0);
+    const pendingBefore = f.engine.state.pendingCount;
+    const beforeContinue = f.calls.length;
+    const staleForecast = f.engine.state.scanRetryAt;
+    assert.ok(staleForecast > f.now());
+    f.setTime(staleForecast);
+    f.engine.startContinue({ scanId: f.engine.state.scanId });
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'ready', f.engine.state.error);
+    assert.equal(f.engine.state.reviewReason, 'deletion-reserve');
+    assert.equal(f.engine.state.pendingCount, pendingBefore);
+    assert.equal(f.calls.length, beforeContinue, 'a forecast invalidated by deletion must be recalculated before spending an identity request');
+    assert.ok(f.engine.state.scanRetryAt > staleForecast);
+    f.setTime(f.engine.state.scanRetryAt);
+    f.engine.startContinue({ scanId: f.engine.state.scanId });
+    await f.engine.job;
+    assert.equal(f.engine.state.phase, 'ready', f.engine.state.error);
+    assert.ok(f.engine.state.pendingCount < pendingBefore, 'continuing at the recalculated deadline must check at least one pending chat');
+    const continued = f.calls.slice(beforeContinue);
+    assert.ok(continued.some(call => call.options.method === 'GET' && /^\/backend-api\/conversation\//.test(call.url.pathname)));
+    assert.equal(continued.some(call => call.url.pathname === '/backend-api/conversations' || call.url.pathname.includes('/gizmos/')), false, 'continuation uses the existing complete inventory');
+    assert.equal(continued.some(call => call.options.method === 'PATCH'), false, 'checking more chats never reuses deletion approval');
+    assert.deepEqual(f.patches().map(call => call.url.pathname.split('/').at(-1)), ids);
   });
 });
